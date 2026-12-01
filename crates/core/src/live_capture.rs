@@ -1,4 +1,4 @@
-use crate::{Error, Result, binary, settings};
+use crate::{Error, Result, binary};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -242,6 +242,7 @@ pub fn resolve_guest_sha256(guest_exe: &Option<String>) -> (Option<String>, Opti
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::settings;
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::process::CommandExt;

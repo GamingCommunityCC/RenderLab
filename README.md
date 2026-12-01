@@ -25,6 +25,12 @@ Outputs in `target/release/`:
 - `renderlab-desktop.exe` (Desktop GUI)
 - `renderlab_capture.dll` (Generic D3D12 hook + Vulkan explicit capture layer)
 
+Double-click `target/release/renderlab-desktop.exe` to open the GUI. A GitHub
+source ZIP contains source files. For a ready-to-run Windows build, download
+**RenderLab-Windows-x64** from a successful [CI run](https://github.com/GamingCommunityCC/RenderLab/actions/workflows/ci.yml),
+extract all three files together, and open `renderlab-desktop.exe`.
+The Windows desktop requires WebView2.
+
 ## Inspect and compare frames
 
 1. Open a capture or select **Explore a sample frame** on the home screen.

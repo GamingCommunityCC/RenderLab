@@ -40,4 +40,12 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RenderLab-Windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/renderlab-desktop.exe
+            target/release/renderlab.exe
+            target/release/renderlab_capture.dll
       # Fixture execution on a physical GPU is a separate manual verification step.
