@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RenderLab",
+  "version": "0.1.0",
+  "identifier": "org.gamingcommunitycc.renderlab",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "title": "RenderLab",
+      "width": 1440,
+      "height": 900,
+      "minWidth": 940,
+      "minHeight": 620
+    }],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+      "capabilities": ["main"]
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

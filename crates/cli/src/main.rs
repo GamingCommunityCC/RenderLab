@@ -1,0 +1,329 @@
+use clap::{Parser, Subcommand};
+use renderlab_core::{analysis, binary, project, sample};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[cfg(windows)]
+mod d3d12;
+mod mcp;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Graphics capture and static binary analysis workbench"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Operation,
+}
+
+#[derive(Subcommand)]
+enum Operation {
+    /// Stream a selected frame's dependency graph or CPU event timeline to stdout.
+    Export {
+        path: PathBuf,
+        #[arg(long)]
+        frame: Option<u64>,
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+    },
+    /// Serve read-only MCP tools for an explicitly selected local capture on stdio.
+    Mcp {
+        capture: PathBuf,
+        #[arg(long)]
+        frame: Option<u64>,
+    },
+    /// Analyze an executable on disk. The executable is never launched.
+    Static {
+        path: PathBuf,
+        #[arg(long, default_value_t = 128)]
+        code_mib: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Analyze an RLC capture and build the selected frame's dependency graph.
+    Analyze {
+        path: PathBuf,
+        #[arg(long)]
+        frame: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate RLC framing, records, and frame analysis.
+    Validate { path: PathBuf },
+    /// Show measured GPU durations and the bounded dependency estimate.
+    Profile {
+        path: PathBuf,
+        #[arg(long)]
+        frame: Option<u64>,
+    },
+    /// Compare output digests from comparable passes in two captures.
+    Compare {
+        left: PathBuf,
+        right: PathBuf,
+        #[arg(long)]
+        left_frame: Option<u64>,
+        #[arg(long)]
+        right_frame: Option<u64>,
+    },
+    /// Generate an authored capture for graph and comparison testing.
+    Fixture {
+        output: PathBuf,
+        #[arg(long)]
+        alternate: bool,
+    },
+    /// Run the explicitly instrumented D3D12 workload and write a capture.
+    CaptureD3d12 { output: PathBuf },
+    /// Create an empty local project database.
+    Init { project: PathBuf },
+    /// Index capture and frame summaries in a project.
+    Import {
+        capture: PathBuf,
+        #[arg(long)]
+        project: PathBuf,
+    },
+    /// List projects' indexed capture records or frame records.
+    List {
+        project: PathBuf,
+        #[arg(long)]
+        capture: Option<i64>,
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Generate, validate and time a synthetic stream of RLC events.
+    Benchmark {
+        output: PathBuf,
+        #[arg(long, default_value_t = 5000)]
+        frames: u64,
+        #[arg(long, default_value_t = 200)]
+        commands_per_frame: u64,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExportFormat {
+    Dot,
+    ChromeTrace,
+}
+
+fn run(cli: Cli) -> renderlab_core::Result<()> {
+    match cli.command {
+        Operation::Export {
+            path,
+            frame,
+            format,
+        } => {
+            let report = analysis::analyze(&path, frame)?;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            match format {
+                ExportFormat::Dot => renderlab_core::export::dot(&report, &mut out)?,
+                ExportFormat::ChromeTrace => {
+                    renderlab_core::export::chrome_trace(&report, &mut out)?
+                }
+            }
+            out.flush()?;
+        }
+        Operation::Mcp { capture, frame } => mcp::serve(&capture, frame)?,
+        Operation::Static {
+            path,
+            code_mib,
+            json,
+        } => {
+            let result = binary::analyze(
+                &path,
+                binary::StaticOptions {
+                    max_code_bytes: code_mib.min(256) * 1024 * 1024,
+                    ..Default::default()
+                },
+            )?;
+            if json {
+                print_json(&result)?;
+            } else {
+                println!(
+                    "{} {} · {} bytes · SHA-256 {}",
+                    result.format, result.architecture, result.file_bytes, result.sha256
+                );
+                println!(
+                    "{} sections · {} imports · {} exports",
+                    result.sections.len(),
+                    result.imports.len(),
+                    result.exports.len()
+                );
+                println!(
+                    "{} unwind ranges · {} decoded · {} graphics import references · {} candidate caller edges",
+                    result.unwind_functions,
+                    result.decoded_functions,
+                    result.graphics_import_references.len(),
+                    result.direct_calls_to_graphics_functions.len()
+                );
+                for import in result
+                    .imports
+                    .iter()
+                    .filter(|import| import.graphics_family.is_some())
+                    .take(30)
+                {
+                    println!("  {}!{}", import.library, import.symbol);
+                }
+                println!(
+                    "{} structurally valid DXBC candidates",
+                    result.shader_containers.len()
+                );
+                for notice in &result.notices {
+                    println!("{notice}");
+                }
+            }
+        }
+        Operation::Analyze { path, frame, json } => {
+            let report = analysis::analyze(&path, frame)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "{} · {} · {}",
+                    report.metadata.application,
+                    report.metadata.producer,
+                    report.metadata.graphics_api
+                );
+                println!(
+                    "{} events · {} frames · {} resources · {} diagnostics",
+                    report.events,
+                    report.frames.len(),
+                    report.resources.len(),
+                    report.diagnostics.len()
+                );
+                if let Some(frame) = &report.frame {
+                    println!(
+                        "Frame {} · {} commands · {} dependency edges",
+                        frame.id,
+                        frame.commands.len(),
+                        frame.dependencies.len()
+                    );
+                    for command in frame.commands.iter().take(40) {
+                        println!(
+                            "  {:>6}  {:<18?}  {}",
+                            command.id, command.kind, command.label
+                        );
+                    }
+                }
+            }
+        }
+        Operation::Validate { path } => {
+            let report = analysis::analyze(&path, None)?;
+            print_json(
+                &serde_json::json!({"status": "valid", "events": report.events, "frames": report.frames.len()}),
+            )?;
+        }
+        Operation::Profile { path, frame } => {
+            let report = analysis::analyze(&path, frame)?;
+            let frame = report
+                .frame
+                .as_ref()
+                .ok_or_else(|| renderlab_core::Error::Invalid("capture has no frames".into()))?;
+            let estimate = analysis::critical_path(frame);
+            print_json(
+                &serde_json::json!({"frame":frame.id,"estimate":estimate,"commands":frame.commands}),
+            )?;
+        }
+        Operation::Compare {
+            left,
+            right,
+            left_frame,
+            right_frame,
+        } => {
+            let a = analysis::analyze(&left, left_frame)?;
+            let b = analysis::analyze(&right, right_frame)?;
+            print_json(&analysis::compare(&a, &b)?)?;
+        }
+        Operation::Fixture { output, alternate } => sample::write(&output, alternate)?,
+        Operation::CaptureD3d12 { output } => {
+            #[cfg(windows)]
+            {
+                print_json(&d3d12::capture(&output)?)?;
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = output;
+                return Err(renderlab_core::Error::Invalid(
+                    "D3D12 capture requires Windows".into(),
+                ));
+            }
+        }
+        Operation::Init { project } => {
+            project::Project::create(&project)?;
+        }
+        Operation::Import { capture, project } => {
+            let id = project::Project::open(&project)?.import(&capture)?;
+            print_json(&serde_json::json!({"capture_id":id}))?;
+        }
+        Operation::List {
+            project,
+            capture,
+            offset,
+            limit,
+        } => {
+            let project = project::Project::open_read_only(&project)?;
+            if let Some(id) = capture {
+                print_json(&project.frames(id, offset, limit)?)?;
+            } else {
+                print_json(&project.captures(offset, limit)?)?;
+            }
+        }
+        Operation::Benchmark {
+            output,
+            frames,
+            commands_per_frame,
+        } => {
+            if frames == 0
+                || frames > 50_000
+                || commands_per_frame == 0
+                || commands_per_frame > analysis::MAX_FRAME_COMMANDS as u64
+                || (u128::from(commands_per_frame) + 2) * u128::from(frames) + 1
+                    > u128::from(renderlab_core::capture::MAX_EVENTS)
+            {
+                return Err(renderlab_core::Error::Invalid(
+                    "benchmark dimensions are outside the supported budget".into(),
+                ));
+            }
+            let start = Instant::now();
+            sample::write_batch(&output, frames, commands_per_frame)?;
+            let write_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let file_bytes = std::fs::metadata(&output)?.len();
+            let start = Instant::now();
+            let result = analysis::analyze(&output, None)?;
+            let initial_read_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let start = Instant::now();
+            analysis::analyze(&output, None)?;
+            let repeat_read_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            print_json(&serde_json::json!({
+                "events":result.events,"frames":frames,"file_bytes":file_bytes,
+                "write_ms":write_ms,"initial_read_ms":initial_read_ms,"repeat_read_ms":repeat_read_ms,
+                "method":"synthetic authored commands, initial read follows writing without OS cache eviction"
+            }))?;
+        }
+    }
+    Ok(())
+}
+
+fn print_json(data: &impl serde::Serialize) -> renderlab_core::Result<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer_pretty(&mut out, data)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(renderlab_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("renderlab: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
