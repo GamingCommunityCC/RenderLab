@@ -2,9 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import './style.css';
 import {
-  type Command, type Details, commandLabel, dependencyGraph, el, fmt, human, ns,
+  type Command, type Details, commandLabel, el, fmt, human, ns,
   queueLabel, timingTimeline, traceCode,
 } from './frame-review';
+import { FrameGraph, type GraphData } from './graph';
 
 type Frame = { id: string; label: string; commands: number; draws: number; dispatches: number; copies: number };
 type Queue = { id: string; kind: string; label: string };
@@ -89,8 +90,7 @@ let filter = '';
 let query = 0;
 let selectionRequest = 0;
 let detail: Details | null = null;
-let drawConnectors: (() => void) | undefined;
-let connectorFrame = 0;
+let graphRequest = 0;
 let graphMode: 'dependencies' | 'timeline' = 'dependencies';
 let comparePath: string | null = null;
 let compareState: Comparison | null = null;
@@ -269,17 +269,21 @@ $('app').innerHTML = `
     <div class="section-head spaced">QUEUES</div>
     <div id="queues" class="panel-content"></div>
   </aside>
-  <div id="divider" class="divider" title="Resize capture sidebar"></div>
+  <div id="divider" class="splitter" role="separator" aria-label="Resize capture sidebar" tabindex="0"></div>
   <section class="center">
     <div class="graph-head">
       <div><h1 id="frame-title">Frame explorer</h1><p id="frame-subtitle">Command and resource dependencies</p></div>
       <div class="graph-tabs" aria-label="Frame visualizations">
-        <button id="graph-deps" class="toggle active" aria-pressed="true">Dependencies</button>
+        <button id="graph-deps" class="toggle active" aria-pressed="true">Frame graph</button>
         <button id="graph-time" class="toggle" aria-pressed="false">GPU timeline</button>
+        <button id="expand-graph" class="toggle" aria-pressed="false">Expand</button>
       </div>
     </div>
     <div class="graph-area" id="graph-area">
-      <div id="graph" aria-label="Selected command dependencies"></div>
+      <div id="graph">
+        <canvas id="graph-canvas" tabindex="0" aria-label="Frame dependency graph. Drag empty space to pan, use the wheel to zoom, and drag nodes to reposition them."></canvas>
+        <p id="graph-message" class="graph-note" hidden></p>
+      </div>
       <div id="timeline-wrap" hidden>
         <p class="graph-note">Current page · Each queue starts at its first displayed timestamp and uses the same duration scale.</p>
         <div id="timeline" aria-label="GPU timestamp timeline by queue"></div>
@@ -293,8 +297,16 @@ $('app').innerHTML = `
         </div>
       </div>
     </div>
+    <div id="graph-controls" class="graph-controls">
+      <button id="graph-fit" title="Fit all commands">Fit frame</button>
+      <button id="graph-focus" title="Center the selected command">Find selection</button>
+      <button id="graph-zoom-out" aria-label="Zoom out">−</button><span id="graph-zoom-level"></span><button id="graph-zoom-in" aria-label="Zoom in">+</button>
+      <input id="graph-scrub" type="range" min="0" max="0" value="0" aria-label="Move through command order">
+      <button id="graph-reset" title="Restore original node positions">Reset layout</button>
+    </div>
     <div id="legend" class="legend"><span><i class="swatch fence"></i> Fence dependency</span><span><i class="swatch resource"></i> Inferred resource producer</span><span><i class="swatch order"></i> Queue order</span></div>
-    <div class="table-head">
+    <div id="table-divider" class="splitter vertical" role="separator" aria-label="Resize command list" aria-orientation="horizontal" tabindex="0"></div>
+    <div id="command-toolbar" class="table-head">
       <b>Commands</b>
       <select id="command-kind" aria-label="Command type">
         <option value="">All types</option><option value="draw">Draws</option><option value="dispatch">Dispatches</option>
@@ -306,6 +318,7 @@ $('app').innerHTML = `
     </div>
     <div class="table-scroll" id="command-scroll"><table><thead><tr><th>ID</th><th>Operation</th><th>Queue</th><th>GPU duration</th><th title="Elapsed time between adjacent timestamped commands on this queue">Queue gap</th></tr></thead><tbody id="rows"></tbody></table></div>
   </section>
+  <div id="inspector-divider" class="splitter" role="separator" aria-label="Resize inspector" tabindex="0"></div>
   <aside class="right" id="frame-right"><div class="section-head">COMMAND INSPECTOR</div><div class="panel-content" id="inspector"></div></aside>
 </main>
 
@@ -456,6 +469,11 @@ $('app').innerHTML = `
 <footer><span id="status" role="status">Ready</span><div class="spacer"></div><span id="stats"></span></footer>
 `;
 
+const frameGraph = new FrameGraph(
+  $<HTMLCanvasElement>('graph-canvas'), $<HTMLInputElement>('graph-scrub'),
+  id => void select(id, true), $('graph-zoom-level')
+);
+
 function setTab(which: Tab) {
   tab = which;
   for (const key of ['static', 'capture', 'frame', 'comparison', 'settings'] as const) {
@@ -504,7 +522,7 @@ function applyTheme(theme: string, scale = 1) {
     delete document.documentElement.dataset.theme;
   }
   document.documentElement.style.setProperty('--ui-scale', String(scale || 1));
-  scheduleConnectors();
+  frameGraph.invalidate();
 }
 
 async function load(file: string, frame: string | null = null) {
@@ -536,7 +554,28 @@ async function install(result: View, title: string, fullPath: string | null = nu
   setTab('frame');
   renderMeta();
   renderDetails(null);
-  await populate(0);
+  await Promise.all([populate(0), loadFrameGraph()]);
+}
+
+async function loadFrameGraph() {
+  const request = ++graphRequest;
+  frameGraph.setData({ nodes: [], edges: [], queues: [] });
+  const message = $('graph-message');
+  message.textContent = 'Loading frame graph…';
+  message.hidden = false;
+  try {
+    const data = await invoke<GraphData>('frame_graph');
+    if (request !== graphRequest) return;
+    frameGraph.setData(data);
+    frameGraph.setSelected(selected);
+    message.textContent = 'No commands recorded for this frame.';
+    message.hidden = data.nodes.length > 0;
+  } catch (error) {
+    if (request === graphRequest) {
+      message.textContent = 'Could not load the frame graph.';
+      report(error);
+    }
+  }
 }
 
 function renderMeta() {
@@ -611,6 +650,7 @@ async function populate(at: number, preferredId: string | null = selected) {
       await select(preferredId, true);
     } else if (!page.items.some(item => item.id === selected)) {
       selected = null;
+      frameGraph.setSelected(null);
       ++selectionRequest;
       renderDetails(null);
       if (page.items[0]) await select(page.items[0].id);
@@ -674,6 +714,7 @@ async function jumpToCommand(id: string) {
 async function select(id: string, reveal = false) {
   if (selected !== id) {
     selected = id;
+    frameGraph.setSelected(id);
     for (const row of $('rows').children) {
       row.classList.toggle('selected', (row as HTMLElement).dataset.command === id);
     }
@@ -687,7 +728,6 @@ async function select(id: string, reveal = false) {
   }
   if (detail?.command.id === id) return;
   detail = null;
-  if (graphMode === 'dependencies') renderGraph();
   const seq = ++selectionRequest;
   $('inspector').replaceChildren(el('p', 'Loading command…', 'muted'));
   try {
@@ -709,7 +749,6 @@ function facts(values: [string, string][]) {
 
 function renderDetails(d: Details | null) {
   detail = d;
-  if (graphMode === 'dependencies') renderGraph();
   const box = $('inspector');
   box.replaceChildren();
   box.scrollTop = 0;
@@ -755,18 +794,11 @@ function renderDetails(d: Details | null) {
   }
 }
 
-function scheduleConnectors() {
-  if (connectorFrame) return;
-  connectorFrame = requestAnimationFrame(() => {
-    connectorFrame = 0;
-    if (tab === 'frame' && graphMode === 'dependencies') drawConnectors?.();
-  });
-}
-
 function renderGraph() {
   const overview = graphMode === 'dependencies';
   $('graph').hidden = !view || !overview;
   $('legend').hidden = !view || !overview;
+  $('graph-controls').hidden = !view || !overview;
   $('timeline-wrap').hidden = !view || overview;
   for (const [id, active] of [['graph-deps', overview], ['graph-time', !overview]] as const) {
     $(id).classList.toggle('active', active);
@@ -774,8 +806,7 @@ function renderGraph() {
   }
   if (!view) return;
   if (overview) {
-    drawConnectors = dependencyGraph($('graph'), detail, id => void jumpToCommand(id));
-    scheduleConnectors();
+    frameGraph.invalidate();
   } else {
     timingTimeline($('timeline'), page.items, selected, id => void jumpToCommand(id));
   }
@@ -1473,13 +1504,13 @@ $('dock-explorer').onclick = () => {
   showExplorerDock = !showExplorerDock;
   $('dock-explorer').classList.toggle('active', showExplorerDock);
   $('frame').classList.toggle('no-left', !showExplorerDock);
-  scheduleConnectors();
+  frameGraph.invalidate();
 };
 $('dock-inspector').onclick = () => {
   showInspectorDock = !showInspectorDock;
   $('dock-inspector').classList.toggle('active', showInspectorDock);
   $('frame').classList.toggle('no-right', !showInspectorDock);
-  scheduleConnectors();
+  frameGraph.invalidate();
 };
 
 // Cycle themes from toolbar
@@ -1661,26 +1692,67 @@ $('clear-filter').onclick = () => {
 };
 $('graph-deps').onclick = () => { graphMode = 'dependencies'; renderGraph(); };
 $('graph-time').onclick = () => { graphMode = 'timeline'; renderGraph(); };
-$('divider').onpointerdown = e => {
-  const d = $('divider');
-  d.setPointerCapture(e.pointerId);
-  d.onpointermove = m => $('frame').style.setProperty('--left', Math.min(360, Math.max(170, m.clientX)) + 'px');
-  d.onpointerup = () => {
-    d.onpointermove = null;
-  };
+$('graph-fit').onclick = () => frameGraph.fit();
+$('graph-focus').onclick = () => frameGraph.focus(selected);
+$('graph-zoom-in').onclick = () => frameGraph.zoom(1.3);
+$('graph-zoom-out').onclick = () => frameGraph.zoom(1 / 1.3);
+$('graph-reset').onclick = () => frameGraph.resetLayout();
+$('expand-graph').onclick = () => {
+  const expanded = $('frame').classList.toggle('graph-expanded');
+  $('expand-graph').textContent = expanded ? 'Restore panels' : 'Expand';
+  $('expand-graph').setAttribute('aria-pressed', String(expanded));
+  frameGraph.invalidate();
 };
+
+function resize(id: string, vertical: boolean, update: (delta: number) => void) {
+  const handle = $(id);
+  const position = (e: PointerEvent) => vertical ? e.clientY : e.clientX;
+  let previous: number | null = null;
+  handle.onpointerdown = e => {
+    previous = position(e);
+    handle.setPointerCapture(e.pointerId);
+  };
+  handle.onpointermove = e => {
+    if (previous === null) return;
+    const at = position(e);
+    update(at - previous);
+    previous = at;
+  };
+  handle.onlostpointercapture = () => { previous = null; };
+  handle.onkeydown = e => {
+    const neg = vertical ? 'ArrowUp' : 'ArrowLeft';
+    const pos = vertical ? 'ArrowDown' : 'ArrowRight';
+    if (e.key !== neg && e.key !== pos) return;
+    update(e.key === neg ? -20 : 20);
+    e.preventDefault();
+  };
+}
+
+function resizeSidebar(side: 'left' | 'right', delta: number) {
+  const pane = $('frame-' + side);
+  const other = $('frame-' + (side === 'left' ? 'right' : 'left'));
+  const max = Math.min(560, $('frame').clientWidth - other.offsetWidth - 360);
+  const width = Math.max(140, Math.min(max, pane.offsetWidth + delta));
+  $('frame').style.setProperty('--' + side, width + 'px');
+}
+resize('divider', false, delta => resizeSidebar('left', delta));
+resize('inspector-divider', false, delta => resizeSidebar('right', -delta));
+resize('table-divider', true, delta => {
+  const height = Math.max(78, Math.min($('graph-area').clientHeight + $('command-scroll').clientHeight - 125,
+    $('command-scroll').clientHeight - delta));
+  $('frame').style.setProperty('--command-height', height + 'px');
+});
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
     e.preventDefault();
     if (tab === 'static') binaryAction();
     else openRlcAction();
   }
-  if (e.key === '/' && !(e.target instanceof HTMLInputElement) && tab === 'frame') {
+  if (e.key === '/' && !(e.target instanceof HTMLInputElement) && tab === 'frame' && !$('frame').classList.contains('graph-expanded')) {
     e.preventDefault();
     $('filter').focus();
   }
 });
-new ResizeObserver(scheduleConnectors).observe($('graph-area'));
 
 $('static-content').append(el('p', 'Choose a PE or ELF file to inspect.', 'muted'));
 resetComparison(null);

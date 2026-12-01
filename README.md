@@ -35,8 +35,11 @@ The Windows desktop requires WebView2.
 
 1. Open a capture or select **Explore a sample frame** on the home screen.
 2. Select a command to see its trace pseudocode, recorded fence waits, pipeline,
-   and resources. Click a related command in the graph to follow the dependency
-   across pages. Use **GPU timeline** to view timed work on each queue.
+   and resources. The frame graph shows command order on queue lanes. Drag empty
+   space to pan, scroll to zoom, and drag nodes to reposition them. Use **Fit frame**
+   for an overview or **Find selection** to center an inspected command. Resize panels
+   by dragging the dividers, or choose **Expand** for a larger canvas. **GPU timeline**
+   shows timed work on each queue.
 3. Choose **Compare with…** to select a candidate against the current frame.
    Click a matched command for side-by-side pseudocode, or enable **Timing
    changes only** to show pairs with measured timing differences. **Compare →

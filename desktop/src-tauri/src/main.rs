@@ -218,6 +218,53 @@ async fn commands(
     .map_err(error)
 }
 
+#[tauri::command]
+async fn frame_graph(workspace: State<'_, Workspace>) -> Result<Value, String> {
+    let capture = current(&workspace)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(frame) = &capture.report.frame else {
+            return json!({"nodes":[],"edges":[],"queues":[]});
+        };
+        let nodes: Vec<_> = frame
+            .commands
+            .iter()
+            .map(|command| {
+                (
+                    command.id.to_string(),
+                    command.queue.to_string(),
+                    command_kind(command.kind),
+                    command.label.chars().take(96).collect::<String>(),
+                )
+            })
+            .collect();
+        let mut edges: Vec<_> = frame
+            .dependencies
+            .iter()
+            .map(|edge| {
+                (
+                    capture.commands[&edge.before],
+                    capture.commands[&edge.after],
+                    match edge.kind {
+                        analysis::DependencyKind::QueueOrder => 0,
+                        analysis::DependencyKind::ResourceProducer => 1,
+                        analysis::DependencyKind::Fence => 2,
+                    },
+                )
+            })
+            .collect();
+        edges.dedup();
+        let queues: Vec<_> = capture
+            .report
+            .queues
+            .iter()
+            .map(|queue| (queue.id.to_string(), short(&queue.label)))
+            .collect();
+        json!({"nodes":nodes, "edges":edges, "queues":queues})
+    })
+    .await
+    .map_err(error)
+}
+
 fn command_kind(kind: renderlab_core::capture::CommandKind) -> &'static str {
     use renderlab_core::capture::CommandKind::*;
     match kind {
@@ -768,6 +815,7 @@ fn main() {
             open_sample,
             commands,
             inspect_command,
+            frame_graph,
             static_scan,
             static_open,
             static_save,
