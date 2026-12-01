@@ -14,7 +14,7 @@ crc32fast = "1"
 memmap2 = "0.9"
 sha2 = "0.10"
 object = { version = "0.39", default-features = false, features = ["read", "std"] }
-iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "instr_info"] }
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
 rayon = "1"
 rusqlite = { version = "0.39", features = ["bundled"] }
 tempfile.workspace = true

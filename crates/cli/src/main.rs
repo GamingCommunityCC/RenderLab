@@ -20,6 +20,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Operation {
+    /// Index an executable and save the static research project.
+    Research {
+        binary: PathBuf,
+        project: PathBuf,
+        #[arg(long, default_value_t = 128)]
+        code_mib: usize,
+    },
+    /// Query the indexed function list in a saved research project.
+    Functions {
+        project: PathBuf,
+        #[arg(long, default_value = "")]
+        family: String,
+        #[arg(long, default_value = "")]
+        rva: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Inspect assembly and graphics evidence for a function start RVA.
+    Function { project: PathBuf, rva: String },
     /// Stream a selected frame's dependency graph or CPU event timeline to stdout.
     Export {
         path: PathBuf,
@@ -111,6 +130,41 @@ enum ExportFormat {
 
 fn run(cli: Cli) -> renderlab_core::Result<()> {
     match cli.command {
+        Operation::Research {
+            binary,
+            project,
+            code_mib,
+        } => {
+            let start = Instant::now();
+            let index = renderlab_core::architecture::Architecture::analyze(&binary, code_mib)?;
+            let scan_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let start = Instant::now();
+            index.save(&project)?;
+            print_json(
+                &serde_json::json!({"functions":index.binary.unwind_function_sample.len(),
+                "decoded":index.binary.decoded_functions,"direct_graphics_references":index.binary.graphics_import_references.len(),
+                "call_edges":index.binary.direct_calls_to_graphics_functions.len(),"shader_references":index.binary.shader_references.len(),"shader_candidates":index.binary.shader_containers.len(),
+                "families":index.families.iter().map(|(name, ids)| (name, ids.len())).collect::<std::collections::BTreeMap<_,_>>(),
+                "scan_ms":scan_ms,"index_save_ms":start.elapsed().as_secs_f64()*1000.0,"project_bytes":std::fs::metadata(project)?.len()}),
+            )?;
+        }
+        Operation::Functions {
+            project,
+            family,
+            rva,
+            offset,
+        } => {
+            let index = renderlab_core::architecture::Architecture::open(&project)?;
+            let (total, items) = index.find(&family, &rva, offset);
+            print_json(&serde_json::json!({"total":total,"items":items}))?;
+        }
+        Operation::Function { project, rva } => {
+            let index = renderlab_core::architecture::Architecture::open(&project)?;
+            let rva =
+                u32::from_str_radix(rva.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                    .map_err(|error| renderlab_core::Error::Invalid(error.to_string()))?;
+            print_json(&index.inspect(rva, true)?)?;
+        }
         Operation::Export {
             path,
             frame,

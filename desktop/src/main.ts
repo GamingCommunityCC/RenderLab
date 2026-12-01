@@ -1,6 +1,6 @@
 
 import { invoke } from '@tauri-apps/api/core';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import './style.css';
 
 type Frame = {id:string;label:string;commands:number;draws:number;dispatches:number;copies:number};
@@ -13,15 +13,20 @@ type View = {metadata:{application:string;producer:string;graphics_api:string;ad
 type Page = {items:Command[];edges:Edge[];count:number};
 type Details = {command:Command;resources:{access:string;resource:{label:string;bytes:number|null}}[];
   guest_links:string[]|null;pipeline:{label:string;shader_hashes:string[]}|null;dependencies:Edge[];snapshots:{sha256:string}[]};
-type StaticReport = {sha256:string;format:string;architecture:string;file_bytes:number;import_count:number;
-  imports:{library:string;symbol:string;graphics_family:string;iat_rva:number|null}[];
-  functions:number;decoded:number;references:number;callers:number;shader_candidates:number;notices:string[]};
+type StaticReport = {name:string;sha256:string;format:string;architecture:string;file_bytes:number;
+  import_count:number;functions:number;decoded:number;references:number;callers:number;shader_candidates:number;
+  shaders:{format:string;file_offset:number;size:number}[];notices:string[];families:{name:string;count:number}[]};
+type FunctionRow={rva:number;size:number;evidence:string};
+type FunctionPage={count:number;items:FunctionRow[]};
+type Call={instruction_rva:number;caller_rva:number;target_rva:number};
+type FunctionDetail={function:FunctionRow;file_offset:number|null;assembly:{rva:number;text:string}[];assembly_omitted:boolean;assembly_error:string|null;
+  imports:[{instruction_rva:number;kind:string},{library:string;symbol:string}][];shaders:[{instruction_rva:number},{format:string;sha256:string;file_offset:number}][];callers:Call[];callees:Call[]};
 type Comparison = {comparable_snapshots:number;same_guest_binary:boolean|null;
   first_observed_difference:{correspondence:string;left_command:string;right_command:string;resource:string}|null};
 type Tab='frame'|'static'|'comparison';
 
 let view:View|null=null, page:Page={items:[],edges:[],count:0};
-let path:string|null=null, tab:Tab='frame', offset=0, selected:string|null=null, busy=false;
+let path:string|null=null, tab:Tab='static', offset=0, selected:string|null=null, busy=false;
 let filter='', query=0, selectionRequest=0, zoom=1;
 const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T;
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,text?:string,cls?:string)=>{
@@ -34,13 +39,14 @@ const bytes=(n:number|null)=>n===null?'—':n<1024?fmt.format(n)+' B':n<1048576?
 
 $('app').innerHTML=`
 <header class="top">
-  <div class="brand"><span class="mark">⌗</span> RenderLab</div>
-  <div class="actions"><button id="open" class="primary">Open capture <kbd>Ctrl O</kbd></button><button id="binary">Analyze binary</button><button id="sample">Load sample</button></div>
+  <div class="brand">RenderLab</div>
+  <div class="actions"><button id="binary" class="primary">Analyze executable <kbd>Ctrl O</kbd></button><button id="open-project">Open project</button><button id="save-project" disabled>Save project</button></div>
   <div class="spacer"></div><span class="file" id="file">Local workspace</span><button id="theme" title="Toggle light theme" aria-label="Toggle theme">◐</button>
 </header>
 <nav class="tabs" aria-label="Workspaces">
-  <button data-tab="frame" class="current">Frame explorer</button><button data-tab="static">Static analysis</button><button data-tab="comparison">Frame comparison</button>
-  <div class="spacer"></div><button id="compare" disabled>Compare capture</button>
+  <button data-tab="static" class="current">Architecture</button><button data-tab="frame">Runtime captures</button><button data-tab="comparison">Frame comparison</button>
+  <div class="spacer"></div><div class="actions" id="runtime-actions" hidden>
+<button id="open">Open .rlc</button><button id="sample">Load sample</button><button id="save-sample">Save sample .rlc</button><button id="compare" disabled>Compare capture</button></div>
 </nav>
 <div class="busy" id="busy" role="status" hidden></div>
 <main id="frame" class="workbench">
@@ -60,7 +66,22 @@ $('app').innerHTML=`
   </section>
   <aside class="right"><div class="section-head">COMMAND INSPECTOR</div><div class="panel-content" id="inspector"></div></aside>
 </main>
-<section id="static" class="document" hidden><h1>Static analysis</h1><p class="muted">Read-only executable evidence.</p><div id="static-content"></div></section>
+<section id="static" class="architecture-workspace">
+  <div id="start" class="start">
+    <p class="start-label">STATIC GRAPHICS ANALYSIS</p><h1>Explore an executable</h1>
+    <p>Find graphics API references, follow CPU functions, and inspect assembly directly from a compiled executable.</p>
+    <button id="start-open" class="primary">Choose executable</button>
+    <p class="muted">Static analysis reads the file without running it. You can start without a capture.</p>
+  </div>
+  <div id="research" class="research" hidden>
+    <section class="research-list"><div class="research-head"><h1 id="binary-name"></h1><p id="binary-summary" class="muted"></p></div>
+      <div class="research-head"><h2>Graphics evidence map</h2><p class="muted">Pick an API family to inspect its functions.</p><div id="families" class="family-map"></div></div>
+      <div class="table-head"><b>Functions</b><label class="search"><input id="function-query" placeholder="Hexadecimal RVA" aria-label="Search function RVA"></label><div class="spacer"></div><button id="func-prev">‹</button><span id="func-page"></span><button id="func-next">›</button></div>
+      <div class="table-scroll"><table><thead><tr><th>RVA</th><th>Size</th><th>Evidence</th></tr></thead><tbody id="functions"></tbody></table></div>
+    </section>
+    <aside class="research-detail"><div class="section-head">FUNCTION INSPECTOR</div><div id="static-content" class="panel-content"></div></aside>
+  </div>
+</section>
 <section id="comparison" class="document" hidden><h1>Frame comparison</h1><p class="muted">Find the first observed digest difference across matched passes.</p><div id="comparison-content"></div></section>
 <section class="timeline" id="timeline-wrap"><div class="section-head timeline-title">GPU TIMELINE <span>Independent queue clocks</span></div><canvas id="timeline" aria-label="GPU timestamp timeline by queue"></canvas></section>
 <footer><span id="status" role="status">Ready</span><div class="spacer"></div><span id="stats"></span></footer>
@@ -69,7 +90,7 @@ $('app').innerHTML=`
 function setTab(which:Tab){
   tab=which;
   for(const key of ['frame','static','comparison'])$(key).hidden=key!==which;
-  $('timeline-wrap').hidden=which!=='frame';
+  $('timeline-wrap').hidden=which!=='frame';$('runtime-actions').hidden=which==='static';
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach(b=>b.classList.toggle('current',b.dataset.tab===which));
   if(which==='frame')requestAnimationFrame(draw);
 }
@@ -216,12 +237,77 @@ function draw(){
   }
   if(!timed){ctx.fillStyle=colour('--muted');ctx.fillText('No GPU timestamps recorded for this page',145,37);}
 }
-function renderStatic(r:StaticReport){
-  const box=$('static-content');box.replaceChildren(facts([['Image',r.format+' '+r.architecture],['File size',bytes(r.file_bytes)],['SHA-256',r.sha256],
-    ['Imports',fmt.format(r.import_count)],['Unwind ranges',fmt.format(r.functions)],['Decoded functions',fmt.format(r.decoded)],
-    ['IAT references',fmt.format(r.references)],['Candidate callers',fmt.format(r.callers)],['DXBC candidates',fmt.format(r.shader_candidates)]]),el('h2','Graphics imports'));
-  for(const e of r.imports){const row=el('div',undefined,'report-row');row.append(el('span',e.graphics_family,'pill'),el('code',e.library+'!'+e.symbol),el('span',e.iat_rva===null?'':'RVA 0x'+e.iat_rva.toString(16),'muted'));box.append(row);}
+let staticResult:StaticReport|null=null, family='', fnOffset=0, fnCount=0, fnQueryId=0, fnDetailId=0;
+const hex=(n:number)=>'0x'+n.toString(16).toUpperCase();
+async function renderStatic(r:StaticReport){
+  staticResult=r;family=r.families[0]?.name??'';fnOffset=0;++fnDetailId;
+  $('start').hidden=true;$('research').hidden=false;$<HTMLButtonElement>('save-project').disabled=false;
+  $('binary-name').textContent=r.name;
+  $('binary-summary').textContent=r.format+' '+r.architecture+' · '+fmt.format(r.functions)+' indexed functions · '+fmt.format(r.references)+' graphics references';
+  $('file').textContent=r.name;$<HTMLInputElement>('function-query').value='';
+  renderFamilies();renderBinaryEvidence(r);await listFunctions(0);
+}
+function renderFamilies(){
+  const box=$('families');box.replaceChildren();
+  if(!staticResult)return;
+  for(const entry of [{name:'',count:staticResult.functions},...staticResult.families]){
+    const button=el('button',undefined,'family-node'+(entry.name===family?' active':''));
+    button.append(el('strong',entry.name||'All functions'),el('small',fmt.format(entry.count)+' functions'));
+    button.onclick=()=>{family=entry.name;renderFamilies();void listFunctions(0);};box.append(button);
+  }
+  if(!staticResult.families.length)box.append(el('p','No graphics import references were detected. Indexed functions are still available.','muted'));
+}
+function renderBinaryEvidence(r:StaticReport){
+  const box=$('static-content');
+  box.replaceChildren(el('h2','Binary evidence'),
+    facts([['Indexed functions',fmt.format(r.functions)],['Decoded ranges',fmt.format(r.decoded)],
+      ['Graphics references',fmt.format(r.references)],['Direct caller edges',fmt.format(r.callers)],['Shader candidates',fmt.format(r.shader_candidates)],['File size',bytes(r.file_bytes)]]),
+    el('code',r.sha256),el('p','Pick a function from the list to inspect its assembly and references.','muted'));
+  if(r.shaders.length){
+    box.append(el('h3','Embedded shader candidates'));
+    for(const shader of r.shaders.slice(0,30))box.append(el('p',shader.format+' · file offset '+hex(shader.file_offset)+' · '+bytes(shader.size),'mono'));
+  }
   for(const note of r.notices)box.append(el('p',note,'muted'));
+}
+async function listFunctions(at:number){
+  const request=++fnQueryId;
+  try{
+    const query=$<HTMLInputElement>('function-query').value.trim().slice(0,8+2);
+    const page=await invoke<FunctionPage>('static_functions',{family,query,offset:at});
+    if(request!==fnQueryId)return;fnOffset=at;fnCount=page.count;
+    const table=$('functions');table.replaceChildren();
+    for(const row of page.items){
+      const tr=el('tr');tr.tabIndex=0;
+      tr.append(el('td',hex(row.rva),'mono'),el('td',bytes(row.size)),el('td',row.evidence));
+      tr.onclick=()=>void showFunction(row.rva);tr.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();void showFunction(row.rva);}};
+      table.append(tr);
+    }
+    $('func-page').textContent=page.count?(at+1)+'–'+Math.min(at+100,page.count)+' / '+fmt.format(page.count):'No matches';
+    $<HTMLButtonElement>('func-prev').disabled=at===0;$<HTMLButtonElement>('func-next').disabled=at+100>=fnCount;
+  }catch(error){report(error);}
+}
+async function showFunction(rva:number){
+  const request=++fnDetailId, box=$('static-content');
+  box.replaceChildren(el('p','Reading assembly for '+hex(rva)+'…','muted'));
+  try{
+    const detail=await invoke<FunctionDetail>('static_function',{rva});
+    if(request!==fnDetailId)return;
+    const f=detail.function;
+    const back=el('button','Binary overview');back.onclick=()=>{if(staticResult){++fnDetailId;renderBinaryEvidence(staticResult);}};
+    box.replaceChildren(back,el('h2',hex(f.rva)),facts([['Evidence',f.evidence],['Size',bytes(f.size)],['File offset',detail.file_offset===null?'Unavailable':hex(detail.file_offset)]]));
+    for(const [reference,entry] of detail.imports)box.append(el('p',hex(reference.instruction_rva)+' · '+human(reference.kind),'muted'),el('code',entry.library+'!'+entry.symbol));
+    if(detail.shaders.length)box.append(el('h3','Direct shader address references'));
+    for(const [reference,shader] of detail.shaders)box.append(el('p',hex(reference.instruction_rva)+' references '+shader.format+' at file offset '+hex(shader.file_offset),'mono'),el('code',shader.sha256));
+    for(const [title,edges,side] of [['Callers',detail.callers,'caller_rva'],['Recorded callees',detail.callees,'target_rva']] as const){
+      if(!edges.length)continue;
+      box.append(el('h3',title));
+      for(const edge of edges){const b=el('button',hex(edge[side])+' · call at '+hex(edge.instruction_rva));b.onclick=()=>void showFunction(edge[side]);box.append(b);}
+    }
+    box.append(el('h3','Assembly'));
+    if(detail.assembly_error)box.append(el('p',detail.assembly_error,'muted'));
+    if(detail.assembly.length)box.append(el('pre',detail.assembly.map(line=>hex(line.rva)+'  '+line.text).join('\n')));
+    if(detail.assembly_omitted)box.append(el('p','Assembly is bounded to the first 512 instructions.','muted'));
+  }catch(error){if(request===fnDetailId)box.replaceChildren(el('p',String(error),'muted'));}
 }
 function renderCompare(c:Comparison){
   const box=$('comparison-content'),d=c.first_observed_difference;
@@ -232,7 +318,27 @@ function renderCompare(c:Comparison){
 const openAction=()=>operation('Reading capture…',async()=>{const file=await choose('RenderLab captures',['rlc']);if(file)await load(file);});
 $('open').onclick=openAction;$('empty-open').onclick=openAction;
 $('sample').onclick=()=>operation('Generating authored sample…',async()=>{const r=await invoke<View>('open_sample');path=null;await install(r,'Authored sample');});
-$('binary').onclick=()=>operation('Scanning binary without execution…',async()=>{const f=await choose('Executable and library files',['exe','dll','elf','so']);if(f){renderStatic(await invoke<StaticReport>('static_scan',{path:f}));setTab('static');$('status').textContent='Static scan complete';}});
+const binaryAction=()=>operation('Scanning executable without running it…',async()=>{
+  const f=await choose('Executable and library files',['exe','dll','elf','so']);if(!f)return;
+  const r=await invoke<StaticReport>('static_scan',{path:f});setTab('static');await renderStatic(r);$('status').textContent='Static scan complete';
+});
+$('binary').onclick=binaryAction;$('start-open').onclick=binaryAction;
+$('open-project').onclick=()=>operation('Opening static research project…',async()=>{
+  const f=await choose('RenderLab static project',['rlab']);if(!f)return;
+  const r=await invoke<StaticReport>('static_open',{path:f});setTab('static');await renderStatic(r);$('status').textContent='Project opened';
+});
+$('save-project').onclick=()=>operation('Saving static research project…',async()=>{
+  const f=await save({defaultPath:'analysis.rlab',filters:[{name:'RenderLab project',extensions:['rlab']}]});
+  if(f){await invoke('static_save',{path:f});$('status').textContent='Project saved';}
+});
+$('save-sample').onclick=()=>operation('Saving an authored .rlc sample…',async()=>{
+  const f=await save({defaultPath:'sample.rlc',filters:[{name:'RenderLab capture',extensions:['rlc']}]});
+  if(f){await invoke('save_sample',{path:f});$('status').textContent='Sample capture saved';}
+});
+let fnDebounce=0;
+$<HTMLInputElement>('function-query').oninput=()=>{clearTimeout(fnDebounce);fnDebounce=window.setTimeout(()=>void listFunctions(0),150);};
+$('func-prev').onclick=()=>void listFunctions(Math.max(0,fnOffset-100));
+$('func-next').onclick=()=>void listFunctions(fnOffset+100);
 $('compare').onclick=()=>operation('Comparing captured output digests…',async()=>{const f=await choose('RenderLab captures',['rlc']);if(f){renderCompare(await invoke<Comparison>('compare_capture',{path:f}));setTab('comparison');$('status').textContent='Comparison complete';}});
 document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach(b=>b.onclick=()=>setTab(b.dataset.tab as Tab));
 $('theme').onclick=()=>{const next=document.documentElement.dataset.theme==='light'?'dark':'light';document.documentElement.dataset.theme=next;localStorage.setItem('renderlab.theme',next);draw();};
@@ -244,9 +350,9 @@ function setZoom(next:number){zoom=Math.min(1.7,Math.max(.7,next));$('zoom-reset
 $('zoom-out').onclick=()=>setZoom(zoom-.1);$('zoom-reset').onclick=()=>setZoom(1);$('zoom-in').onclick=()=>setZoom(zoom+.1);
 $('graph').onclick=e=>{const b=$('graph').getBoundingClientRect(),x=e.clientX-b.x,y=e.clientY-b.y;const node=nodes.find(n=>x>=n.x&&x<=n.x+n.w&&y>=n.y&&y<=n.y+n.h);if(node)void select(node.id);};
 $('divider').onpointerdown=e=>{const d=$('divider');d.setPointerCapture(e.pointerId);d.onpointermove=m=>$('frame').style.setProperty('--left',Math.min(320,Math.max(155,m.clientX))+'px');d.onpointerup=()=>{d.onpointermove=null;};};
-document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='o'){e.preventDefault();openAction();}
+document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='o'){e.preventDefault();if(tab==='static')binaryAction();else openAction();}
   if(e.key==='/'&&!(e.target instanceof HTMLInputElement)&&tab==='frame'){e.preventDefault();$('filter').focus();}});
 new ResizeObserver(()=>requestAnimationFrame(draw)).observe($('graph-area'));
 $('static-content').append(el('p','Choose a PE or ELF file to inspect.','muted'));
 $('comparison-content').append(el('p','Open a capture, then choose Compare capture.','muted'));
-renderMeta();renderCommands();renderDetails(null);
+renderMeta();renderCommands();renderDetails(null);setTab('static');

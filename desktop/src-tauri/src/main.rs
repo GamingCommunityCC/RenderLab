@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use renderlab_core::{analysis, binary};
+use renderlab_core::analysis;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -211,27 +211,109 @@ fn edge_row(edge: &analysis::Dependency) -> Value {
     json!({"before":edge.before.to_string(),"after":edge.after.to_string(),"kind":edge.kind})
 }
 
+#[derive(Default)]
+struct StaticWorkspace(Mutex<Option<Arc<renderlab_core::architecture::Architecture>>>);
+
+fn static_current(
+    workspace: &StaticWorkspace,
+) -> Result<Arc<renderlab_core::architecture::Architecture>, String> {
+    workspace
+        .0
+        .lock()
+        .map_err(error)?
+        .clone()
+        .ok_or_else(|| "Analyze an executable first.".into())
+}
+
+fn install_static(
+    index: renderlab_core::architecture::Architecture,
+    workspace: &StaticWorkspace,
+) -> Result<Value, String> {
+    let report = &index.binary;
+    let families: Vec<_> = index
+        .families
+        .iter()
+        .map(|(name, functions)| json!({"name":name,"count":functions.len()}))
+        .collect();
+    let result = json!({
+        "name":index.source.file_name().unwrap_or_default().to_string_lossy(),
+        "sha256":report.sha256,"format":report.format,"architecture":report.architecture,
+        "file_bytes":report.file_bytes,"import_count":report.imports.len(),
+        "functions":report.unwind_function_sample.len(),"decoded":report.decoded_functions,
+        "references":report.graphics_import_references.len(),"callers":report.direct_calls_to_graphics_functions.len(),
+        "shaders":report.shader_containers.iter().take(200).collect::<Vec<_>>(),
+        "shader_candidates":report.shader_containers.len(),"notices":report.notices,"families":families
+    });
+    *workspace.0.lock().map_err(error)? = Some(Arc::new(index));
+    Ok(result)
+}
+
 #[tauri::command]
-async fn static_scan(path: String) -> Result<Value, String> {
+async fn static_scan(path: String, workspace: State<'_, StaticWorkspace>) -> Result<Value, String> {
     let report = tauri::async_runtime::spawn_blocking(move || {
-        binary::analyze(&PathBuf::from(path), Default::default())
+        renderlab_core::architecture::Architecture::analyze(&PathBuf::from(path), 128)
     })
     .await
     .map_err(error)?
     .map_err(error)?;
-    let imports = report
-        .imports
-        .iter()
-        .filter(|entry| entry.graphics_family.is_some())
-        .take(200)
-        .collect::<Vec<_>>();
-    Ok(json!({
-        "sha256":report.sha256,"format":report.format,"architecture":report.architecture,
-        "file_bytes":report.file_bytes,"sections":report.sections,"import_count":report.imports.len(),
-        "imports":imports,"functions":report.unwind_functions,"decoded":report.decoded_functions,
-        "references":report.graphics_import_references.len(),"callers":report.direct_calls_to_graphics_functions.len(),
-        "shader_candidates":report.shader_containers.len(),"notices":report.notices
-    }))
+    install_static(report, &workspace)
+}
+
+#[tauri::command]
+async fn static_open(path: String, workspace: State<'_, StaticWorkspace>) -> Result<Value, String> {
+    let index = tauri::async_runtime::spawn_blocking(move || {
+        renderlab_core::architecture::Architecture::open(&PathBuf::from(path))
+    })
+    .await
+    .map_err(error)?
+    .map_err(error)?;
+    install_static(index, &workspace)
+}
+
+#[tauri::command]
+async fn static_save(path: String, workspace: State<'_, StaticWorkspace>) -> Result<(), String> {
+    let index = static_current(&workspace)?;
+    tauri::async_runtime::spawn_blocking(move || index.save(&PathBuf::from(path)))
+        .await
+        .map_err(error)?
+        .map_err(error)
+}
+
+#[tauri::command]
+async fn static_functions(
+    family: String,
+    query: String,
+    offset: usize,
+    workspace: State<'_, StaticWorkspace>,
+) -> Result<Value, String> {
+    let index = static_current(&workspace)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (count, functions) = index.find(&family, &query, offset);
+        json!({"count":count,"items":functions})
+    })
+    .await
+    .map_err(error)
+}
+
+#[tauri::command]
+async fn static_function(rva: u32, workspace: State<'_, StaticWorkspace>) -> Result<Value, String> {
+    let index = static_current(&workspace)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let detail = index.inspect(rva, true).map_err(error)?;
+        serde_json::to_value(detail).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
+async fn save_sample(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        renderlab_core::sample::write(&PathBuf::from(path), false)
+    })
+    .await
+    .map_err(error)?
+    .map_err(error)
 }
 
 #[tauri::command]
@@ -257,12 +339,18 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Workspace::default())
+        .manage(StaticWorkspace::default())
         .invoke_handler(tauri::generate_handler![
             open_capture,
             open_sample,
             commands,
             inspect_command,
             static_scan,
+            static_open,
+            static_save,
+            static_functions,
+            static_function,
+            save_sample,
             compare_capture
         ])
         .run(tauri::generate_context!())

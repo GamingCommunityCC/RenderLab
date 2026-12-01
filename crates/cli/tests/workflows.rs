@@ -78,3 +78,27 @@ fn scanners_identify_real_d3d12_imports_on_disk() {
             .any(|entry| entry.symbol == "D3D12CreateDevice" && entry.iat_rva.is_some())
     );
 }
+#[cfg(windows)]
+#[test]
+fn research_project_reopens_complete_function_index_and_decodes_assembly() {
+    use renderlab_core::architecture::Architecture;
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_renderlab"));
+    let index = Architecture::analyze(executable, 128).unwrap();
+    let (total, sample) = index.find("", "", 0);
+    assert!(total > 256);
+    assert_eq!(total, index.binary.unwind_function_sample.len());
+    assert_eq!(sample.len(), 100);
+    let graphics = index.families.get("Direct3D").unwrap();
+    let rva = graphics[0];
+    let detail = index.inspect(rva, true).unwrap();
+    assert!(!detail.imports.is_empty());
+    assert!(!detail.assembly.is_empty(), "{:?}", detail.assembly_error);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("research.rlab");
+    index.save(&path).unwrap();
+    let restored = Architecture::open(&path).unwrap();
+    assert_eq!(restored.binary.sha256, index.binary.sha256);
+    assert_eq!(restored.find("", "", 0).0, total);
+    assert!(!restored.inspect(rva, false).unwrap().imports.is_empty());
+    assert!(index.save(&path).is_err());
+}

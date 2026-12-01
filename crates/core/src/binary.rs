@@ -4,17 +4,17 @@ use object::LittleEndian as LE;
 use object::read::pe::{ImageNtHeaders, Import, PeFile, PeFile32, PeFile64};
 use object::{Object, ObjectSection, ObjectSymbol};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_FUNCTIONS: usize = 750_000;
+pub const MAX_FUNCTIONS: usize = 1_250_000;
 const MAX_REFERENCES: usize = 200_000;
 const MAX_TEXT: usize = 512;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Section {
     pub name: String,
     pub address: u64,
@@ -23,49 +23,57 @@ pub struct Section {
     pub file_size: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ImportEntry {
     pub library: String,
     pub symbol: String,
     pub iat_rva: Option<u32>,
-    pub graphics_family: Option<&'static str>,
+    pub graphics_family: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct NamedAddress {
     pub name: String,
     pub address: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Function {
     pub start_rva: u32,
     pub end_rva: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ImportReference {
     pub instruction_rva: u32,
     pub function_rva: u32,
     pub iat_rva: u32,
-    pub kind: &'static str,
+    pub kind: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CallReference {
     pub instruction_rva: u32,
     pub caller_rva: u32,
     pub target_rva: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ShaderContainer {
-    pub format: &'static str,
+    pub format: String,
     pub file_offset: u64,
     pub size: u32,
+    pub sha256: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ShaderReference {
+    pub function_rva: u32,
+    pub instruction_rva: u32,
+    pub shader_index: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BinaryReport {
     pub file_bytes: u64,
     pub sha256: String,
@@ -84,6 +92,7 @@ pub struct BinaryReport {
     pub graphics_import_references: Vec<ImportReference>,
     pub direct_calls_to_graphics_functions: Vec<CallReference>,
     pub shader_containers: Vec<ShaderContainer>,
+    pub shader_references: Vec<ShaderReference>,
     pub notices: Vec<String>,
 }
 
@@ -93,6 +102,7 @@ pub struct StaticOptions {
     pub max_code_bytes: usize,
     /// Number of unwind functions retained for display.
     pub function_sample: usize,
+    pub caller_depth: usize,
 }
 
 impl Default for StaticOptions {
@@ -100,6 +110,7 @@ impl Default for StaticOptions {
         Self {
             max_code_bytes: 128 * 1024 * 1024,
             function_sample: 256,
+            caller_depth: 1,
         }
     }
 }
@@ -158,7 +169,8 @@ pub fn analyze_bytes(data: &[u8], options: StaticOptions) -> Result<BinaryReport
         unwind_function_sample: Vec::new(),
         graphics_import_references: Vec::new(),
         direct_calls_to_graphics_functions: Vec::new(),
-        shader_containers: Vec::new(),
+        shader_containers: shader_containers(data),
+        shader_references: Vec::new(),
         notices: Vec::new(),
     };
     for section in file.sections().take(4096) {
@@ -211,14 +223,13 @@ pub fn analyze_bytes(data: &[u8], options: StaticOptions) -> Result<BinaryReport
         for import in file.imports()?.into_iter().take(32768) {
             let label = display(import.library());
             report.imports.push(ImportEntry {
-                graphics_family: graphics_family(&label),
+                graphics_family: graphics_family(&label).map(str::to_owned),
                 library: label,
                 symbol: display(import.name()),
                 iat_rva: None,
             });
         }
     }
-    report.shader_containers = shader_containers(data);
     report.notices.push("Imports and container offsets are static evidence. Callers are candidate graphics-related functions. Runtime behavior was not observed.".into());
     Ok(report)
 }
@@ -271,7 +282,7 @@ fn pe_imports<'data, P: ImageNtHeaders>(
                 imports.push(ImportEntry {
                     library: label.clone(),
                     symbol,
-                    graphics_family: family,
+                    graphics_family: family.map(str::to_owned),
                     iat_rva: Some(address),
                 });
                 address = address
@@ -301,7 +312,7 @@ fn scan_pe64(pe: &PeFile64<'_>, options: StaticOptions, report: &mut BinaryRepor
     let graphics: BTreeMap<_, _> = report
         .imports
         .iter()
-        .filter_map(|entry| Some((entry.iat_rva?, entry.graphics_family?)))
+        .filter_map(|entry| Some((entry.iat_rva?, entry.graphics_family.as_deref()?)))
         .collect();
     let mut regions = Vec::new();
     let mut consumed = 0usize;
@@ -324,7 +335,7 @@ fn scan_pe64(pe: &PeFile64<'_>, options: StaticOptions, report: &mut BinaryRepor
             continue;
         };
         report.unwind_functions += 1;
-        if report.unwind_function_sample.len() < options.function_sample.min(4096) {
+        if report.unwind_function_sample.len() < options.function_sample.min(MAX_FUNCTIONS) {
             report.unwind_function_sample.push(Function {
                 start_rva: start,
                 end_rva: end,
@@ -362,7 +373,8 @@ fn scan_pe64(pe: &PeFile64<'_>, options: StaticOptions, report: &mut BinaryRepor
                                 FlowControl::IndirectCall => "iat_call",
                                 FlowControl::IndirectBranch => "iat_jump",
                                 _ => "iat_reference",
-                            },
+                            }
+                            .into(),
                         })
                     })
                 })
@@ -374,13 +386,17 @@ fn scan_pe64(pe: &PeFile64<'_>, options: StaticOptions, report: &mut BinaryRepor
             .flatten()
             .take(MAX_REFERENCES)
             .collect();
-        let graphics_functions: BTreeSet<_> = report
+        let mut frontier: BTreeSet<_> = report
             .graphics_import_references
             .iter()
             .map(|reference| reference.function_rva)
             .collect();
         let mut call_count = 0;
-        if !graphics_functions.is_empty() {
+        let mut visited = frontier.clone();
+        for _ in 0..options.caller_depth.min(3) {
+            if frontier.is_empty() || call_count >= MAX_REFERENCES {
+                break;
+            }
             let callers: Vec<Vec<_>> = pool.install(|| {
                 regions
                     .par_chunks(groups)
@@ -391,20 +407,29 @@ fn scan_pe64(pe: &PeFile64<'_>, options: StaticOptions, report: &mut BinaryRepor
                             }
                             let target_rva =
                                 address_rva(inst.near_branch_target(), report.image_base)?;
-                            graphics_functions
-                                .contains(&target_rva)
-                                .then_some(CallReference {
-                                    instruction_rva: instruction,
-                                    caller_rva: rva,
-                                    target_rva,
-                                })
+                            frontier.contains(&target_rva).then_some(CallReference {
+                                instruction_rva: instruction,
+                                caller_rva: rva,
+                                target_rva,
+                            })
                         })
                     })
                     .collect()
             });
-            call_count = callers.iter().map(Vec::len).sum::<usize>();
-            report.direct_calls_to_graphics_functions =
-                callers.into_iter().flatten().take(MAX_REFERENCES).collect();
+            let previous = call_count;
+            call_count += callers.iter().map(Vec::len).sum::<usize>();
+            let mut next = BTreeSet::new();
+            for caller in callers
+                .into_iter()
+                .flatten()
+                .take(MAX_REFERENCES - previous)
+            {
+                if visited.insert(caller.caller_rva) {
+                    next.insert(caller.caller_rva);
+                }
+                report.direct_calls_to_graphics_functions.push(caller);
+            }
+            frontier = next;
         }
         if import_count > MAX_REFERENCES || call_count > MAX_REFERENCES {
             report
@@ -412,7 +437,53 @@ fn scan_pe64(pe: &PeFile64<'_>, options: StaticOptions, report: &mut BinaryRepor
                 .push("Static reference budget reached. Some relationships may be omitted.".into());
         }
     }
-    if report.unwind_functions > report.decoded_functions {
+    let shader_addresses: BTreeMap<_, _> = report
+        .shader_containers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, shader)| {
+            report.sections.iter().find_map(|section| {
+                let offset = shader.file_offset.checked_sub(section.file_offset?)?;
+                if offset.checked_add(u64::from(shader.size))? > section.file_size? {
+                    return None;
+                }
+                let va = section.address.checked_add(offset)?;
+                Some((va, index))
+            })
+        })
+        .collect();
+    if !shader_addresses.is_empty() {
+        let batches: Vec<Vec<_>> = pool.install(|| {
+            regions
+                .par_chunks(groups)
+                .map(|regions| {
+                    scan_regions(
+                        regions,
+                        report.image_base,
+                        |function_rva, instruction_rva, instruction| {
+                            if !instruction.is_ip_rel_memory_operand() {
+                                return None;
+                            }
+                            let &shader_index =
+                                shader_addresses.get(&instruction.ip_rel_memory_address())?;
+                            Some(ShaderReference {
+                                function_rva,
+                                instruction_rva,
+                                shader_index,
+                            })
+                        },
+                    )
+                })
+                .collect()
+        });
+        if batches.iter().map(Vec::len).sum::<usize>() > MAX_REFERENCES {
+            report
+                .notices
+                .push("Shader reference budget reached.".into());
+        }
+        report.shader_references = batches.into_iter().flatten().take(MAX_REFERENCES).collect();
+    }
+    if report.unwind_functions > report.decoded_functions && options.max_code_bytes > 0 {
         report
             .notices
             .push("Function scanning reached the requested byte budget.".into());
@@ -452,6 +523,7 @@ fn scan_regions<T>(
 
 fn shader_containers(bytes: &[u8]) -> Vec<ShaderContainer> {
     let mut found = Vec::new();
+    let mut hash_bytes = 0usize;
     for (offset, candidate) in bytes.iter().enumerate() {
         if *candidate != b'D' || offset + 32 > bytes.len() {
             continue;
@@ -481,10 +553,15 @@ fn shader_containers(bytes: &[u8]) -> Vec<ShaderContainer> {
                     start.saturating_add(8).saturating_add(size) <= length as usize
                 });
             if valid {
+                hash_bytes = hash_bytes.saturating_add(length as usize);
+                if hash_bytes > 512 * 1024 * 1024 {
+                    break;
+                }
                 found.push(ShaderContainer {
-                    format: "DXBC",
+                    format: "DXBC".into(),
                     file_offset: offset as u64,
                     size: length,
+                    sha256: format!("{:x}", Sha256::digest(&header[..length as usize])),
                 });
             }
         }

@@ -3,5 +3,5 @@
   "identifier": "main",
   "description": "Open local traces and executable research files",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open"]
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
 }

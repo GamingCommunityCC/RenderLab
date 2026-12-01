@@ -26,3 +26,4 @@ pub enum Error {
 pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
+pub mod architecture;

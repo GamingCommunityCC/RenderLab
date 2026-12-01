@@ -1,9 +1,9 @@
 
 # RenderLab
 
-RenderLab is a local graphics analysis workbench for inspecting compiled binaries, exploring rendering traces, and comparing frame output across renderers or compatibility runtimes. It works independently of any specific game or translation layer.
+RenderLab is a local graphics reverse-engineering workbench. Its primary workflow opens a compiled executable, indexes CPU functions, and connects them to graphics imports, caller evidence, and embedded shader candidates. Runtime captures remain available in a separate workspace.
 
-![RenderLab frame explorer with the authored shadow and water sample](docs/assets/frame-explorer.jpg)
+**Start with Analyze executable.** You do not need an RLC file for this workflow. See [Static research](docs/STATIC_RESEARCH.md) for the function inspector, saved projects, and ways to generate an RLC.
 
 ## Build and run
 
@@ -14,7 +14,7 @@ The CLI builds on Windows and Linux. The desktop currently targets Windows with 
     cargo build --locked --workspace --release
     cargo test --locked --workspace
 
-The executables are target/release/renderlab and target/release/renderlab-desktop, with an .exe suffix on Windows. The desktop can open an RLC capture, scan a local binary, or generate an authored sample. It uses the same Rust engine as the CLI.
+The executables are target/release/renderlab and target/release/renderlab-desktop, with an .exe suffix on Windows. The desktop opens in Architecture. Use Runtime captures to open or generate an RLC. Both workspaces use the same Rust engine as the CLI.
 
 ## Analysis workflows
 
