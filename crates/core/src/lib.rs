@@ -5,6 +5,7 @@ pub mod capture;
 pub mod export;
 pub mod live_capture;
 pub mod project;
+pub mod review;
 pub mod sample;
 pub mod settings;
 

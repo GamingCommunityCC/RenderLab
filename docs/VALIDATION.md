@@ -40,7 +40,7 @@ One run was recorded. No UI, shader, or game performance claim follows from it.
 | Runtime | General instrumentation helpers for D3D12 producers, Vulkan instrumentation, descriptor and barrier detail, heap and residency events, clock calibration, and independent comparison to PIX or RenderDoc. The current hardware producer is an explicitly integrated copy/compute workload. |
 | Analysis | Native and imported capture adapters, full resource snapshots, texture and geometry viewers, graphics-API pipeline decoding, shader export to ShaderLab, DXR/BVH analysis, DRED imports, workload replay, and optimization simulation. |
 | Data | Indexed/random-access capture chunks, interrupted write recovery, advanced queries, and a dedicated cancellation API. Projects index metadata and retain paths to local traces. |
-| Desktop | Larger graphs and timelines use a paged Canvas2D view. WebGPU graph rendering, fully dockable workspaces, installer packaging, and interactive navigation performance targets remain open. |
+| Desktop | The dependency graph focuses on the selected command. GPU timelines and comparison tables use paged data. Full-frame overview, installer packaging, and measured interactive performance targets remain open. |
 | Integrations | The capture producer API and read-only MCP are available. General-purpose plugin isolation, proprietary capture import, and end-to-end integrations with named compatibility runtimes remain open. |
 
 The frame comparator uses metadata and output digests provided by the producer. Matching executable hashes identify the declared guest build. They do not authenticate the trace or prove that a digest used an equivalent resource layout.

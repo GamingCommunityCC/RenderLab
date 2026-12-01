@@ -72,6 +72,7 @@ pub fn write(path: &Path, alternate: bool) -> Result<()> {
             byte_count: bytes.len() as u64,
         };
         let access = |resource, mode| Access { resource, mode };
+        let extra_water_ns = if alternate { 150_000 } else { 0 };
         let first = if alternate { 403 } else { 101 };
         let payloads = [
             Payload::Queue {
@@ -151,7 +152,7 @@ pub fn write(path: &Path, alternate: bool) -> Result<()> {
                     access(water, AccessMode::Write),
                 ],
                 1_500_000,
-                2_500_000,
+                2_500_000 + extra_water_ns,
             ),
             Payload::GuestLink {
                 command: first + 1,
@@ -168,8 +169,8 @@ pub fn write(path: &Path, alternate: bool) -> Result<()> {
                     access(water, AccessMode::Read),
                     access(output, AccessMode::Write),
                 ],
-                2_550_000,
-                3_150_000,
+                2_550_000 + extra_water_ns,
+                3_150_000 + extra_water_ns,
             ),
             snapshot(output, first + 2, &calculate_output),
             Payload::EndFrame { id: 1 },

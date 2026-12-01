@@ -1,4 +1,4 @@
-use renderlab_core::{analysis, binary, capture, project, sample};
+use renderlab_core::{analysis, binary, capture, project, review, sample};
 use std::io::Cursor;
 
 fn meta() -> capture::Metadata {
@@ -97,6 +97,26 @@ fn graph_and_comparison_preserve_guest_provenance_across_runtime_ids() {
     assert!(analysis::analyze(&left, Some(2)).is_err());
     let frame = a.frame.as_ref().unwrap();
     assert_eq!(frame.commands.len(), 3);
+    let waits = &frame.fence_waits[&102];
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        (waits[0].fence, waits[0].value, waits[0].signaling_command),
+        (1, 1, Some(101))
+    );
+    assert_eq!(
+        review::queue_gaps(frame).into_iter().collect::<Vec<_>>(),
+        [(103, 50_000)]
+    );
+    let pairs = review::command_pairs(&a, &b);
+    assert_eq!(pairs.len(), 3);
+    assert_eq!(pairs[0].basis, review::MatchBasis::GuestOperation);
+    assert_eq!(pairs[2].basis, review::MatchBasis::UniqueLabel);
+    let candidate = b.frame.as_ref().unwrap();
+    assert_eq!(
+        candidate.commands[pairs[1].candidate].gpu_duration_ns,
+        Some(1_150_000)
+    );
+
     assert!(
         frame.dependencies.iter().any(|e| e.before == 101
             && e.after == 102
@@ -118,6 +138,47 @@ fn graph_and_comparison_preserve_guest_provenance_across_runtime_ids() {
             .first_observed_difference
             .is_none()
     );
+}
+
+#[test]
+fn command_review_handles_repeated_draws_and_incomplete_timing() {
+    let root = tempfile::tempdir().unwrap();
+    let left = root.path().join("a.rlc");
+    let right = root.path().join("b.rlc");
+    sample::write(&left, false).unwrap();
+    sample::write(&right, true).unwrap();
+    let mut a = analysis::analyze(&left, None).unwrap();
+    let mut b = analysis::analyze(&right, None).unwrap();
+    let draw = |f: &mut analysis::Frame| {
+        f.guest_links.clear();
+        for c in &mut f.commands[1..] {
+            c.label = "Repeated draw".into();
+        }
+    };
+    draw(a.frame.as_mut().unwrap());
+    draw(b.frame.as_mut().unwrap());
+    let pairs = review::command_pairs(&a, &b);
+    assert_eq!(pairs.len(), 2);
+    assert!(
+        pairs
+            .iter()
+            .all(|p| p.basis == review::MatchBasis::QueueSequence)
+    );
+    assert_eq!(
+        pairs
+            .iter()
+            .map(|p| (p.baseline, p.candidate))
+            .collect::<Vec<_>>(),
+        [(1, 1), (2, 2)]
+    );
+
+    let candidate = b.frame.as_mut().unwrap();
+    candidate.commands[2]
+        .label
+        .push_str(" with a different signature");
+    candidate.commands[1].gpu_end = None;
+    assert!(review::queue_gaps(candidate).is_empty());
+    assert!(review::command_pairs(&a, &b).is_empty());
 }
 
 #[test]

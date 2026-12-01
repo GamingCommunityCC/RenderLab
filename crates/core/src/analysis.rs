@@ -97,6 +97,13 @@ pub struct Diagnostic {
     pub details: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FenceWait {
+    pub fence: u64,
+    pub value: u64,
+    pub signaling_command: Option<u64>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Frame {
     pub id: u64,
@@ -104,6 +111,8 @@ pub struct Frame {
     pub dependencies: Vec<Dependency>,
     pub guest_links: BTreeMap<u64, Vec<String>>,
     pub snapshots: Vec<Snapshot>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fence_waits: BTreeMap<u64, Vec<FenceWait>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -212,6 +221,15 @@ impl FrameBuilder {
                 .get(&fence)
                 .and_then(|values| values.range(value..).next())
                 .and_then(|(_, &producer)| producer);
+            self.frame
+                .fence_waits
+                .entry(command)
+                .or_default()
+                .push(FenceWait {
+                    fence,
+                    value,
+                    signaling_command: signal,
+                });
             if let Some(before) = signal {
                 self.edge(before, command, DependencyKind::Fence, None)?;
             } else {

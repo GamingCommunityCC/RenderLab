@@ -1,30 +1,20 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import './style.css';
+import {
+  type Command, type Details, commandLabel, dependencyGraph, el, fmt, human, ns,
+  queueLabel, timingTimeline, traceCode,
+} from './frame-review';
 
 type Frame = { id: string; label: string; commands: number; draws: number; dispatches: number; copies: number };
 type Queue = { id: string; kind: string; label: string };
-type Edge = { before: string; after: string; kind: string };
-type Command = {
-  id: string; queue: string; kind: string; label: string;
-  gpu_duration_ns: number | null; gpu_begin: string | null; gpu_end: string | null;
-  cpu_ns: number | null; logical_bytes: number | null;
-};
 type View = {
   metadata: { application: string; producer: string; graphics_api: string; guest_sha256?: string | null; adapter: string | null; omitted: string[] };
   frame: string | null; frames: Frame[]; frame_count: number; queues: Queue[];
   event_count: number; resource_count: number; peak_bytes: number;
   diagnostics: { label: string; details: string }[];
 };
-type Page = { items: Command[]; edges: Edge[]; count: number };
-type Details = {
-  command: Command;
-  resources: { access: string; resource: { label: string; bytes: number | null } }[];
-  guest_links: string[] | null;
-  pipeline: { label: string; shader_hashes: string[] } | null;
-  dependencies: Edge[];
-  snapshots: { sha256: string }[];
-};
+type Page = { items: Command[]; count: number };
 type StaticReport = {
   name: string; sha256: string; format: string; architecture: string; file_bytes: number;
   import_count: number; functions: number; decoded: number; references: number; callers: number; shader_candidates: number;
@@ -44,8 +34,15 @@ type FunctionDetail = {
 type Comparison = {
   comparable_snapshots: number;
   same_guest_binary: boolean | null;
-  first_observed_difference: { correspondence: string; left_command: string; right_command: string; resource: string } | null;
+  matches: number; baseline_total: number; candidate_total: number;
+  candidate_frame: string | null; candidate_frames: { id: string; label: string }[];
+  first_observed_difference: {
+    correspondence: string; left_command: string; right_command: string; resource: string;
+    left_digest: string; right_digest: string;
+  } | null;
 };
+type ComparePair = { index: number; basis: string; left: Command; right: Command };
+type ComparePage = { count: number; items: ComparePair[] };
 
 type BinaryProbe = {
   path: string; format: string; architecture: string; is_64bit: boolean;
@@ -82,7 +79,7 @@ type RecentCapture = { name: string; path: string; bytes: number; modified_epoch
 type Tab = 'static' | 'capture' | 'frame' | 'comparison' | 'settings';
 
 let view: View | null = null;
-let page: Page = { items: [], edges: [], count: 0 };
+let page: Page = { items: [], count: 0 };
 let path: string | null = null;
 let tab: Tab = 'static';
 let offset = 0;
@@ -91,7 +88,15 @@ let busy = false;
 let filter = '';
 let query = 0;
 let selectionRequest = 0;
-let zoom = 1;
+let detail: Details | null = null;
+let drawConnectors: (() => void) | undefined;
+let connectorFrame = 0;
+let graphMode: 'dependencies' | 'timeline' = 'dependencies';
+let comparePath: string | null = null;
+let compareState: Comparison | null = null;
+let compareOffset = 0;
+let compareQuery = 0;
+let compareSelection = 0;
 let showExplorerDock = true;
 let showInspectorDock = true;
 
@@ -102,16 +107,6 @@ let pollTimer: number | null = null;
 let lastOpenedCapturePath: string | null = null;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const el = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, cls?: string) => {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (cls) node.className = cls;
-  return node;
-};
-const human = (value: string) => value.replaceAll('_', ' ');
-const fmt = new Intl.NumberFormat();
-const ns = (n: number | null) =>
-  n === null ? '—' : n < 1000 ? fmt.format(n) + ' ns' : n < 1e6 ? (n / 1000).toFixed(2) + ' µs' : (n / 1e6).toFixed(2) + ' ms';
 const bytes = (n: number | null) =>
   n === null ? '—' : n < 1024 ? fmt.format(n) + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KiB' : (n / 1048576).toFixed(1) + ' MiB';
 const hex = (n: number) => '0x' + n.toString(16).toUpperCase();
@@ -138,31 +133,29 @@ $('app').innerHTML = `
   <button id="theme" title="Cycle theme" aria-label="Cycle theme">Theme</button>
 </header>
 <nav class="tabs" aria-label="Workspaces">
-  <button data-tab="static" class="current">1 Architecture</button>
-  <button data-tab="capture">2 Capture game</button>
-  <button data-tab="frame">3 Runtime captures</button>
-  <button data-tab="comparison">4 Frame comparison</button>
-  <button data-tab="settings">5 Settings &amp; MCP</button>
+  <button data-tab="static" class="current">Architecture</button>
+  <button data-tab="capture">Live capture</button>
+  <button data-tab="frame">Frame explorer</button>
+  <button data-tab="comparison">Compare</button>
+  <button data-tab="settings">Settings</button>
   <div class="spacer"></div>
   <div class="actions" id="runtime-actions" hidden>
-    <button id="open">Open .rlc</button>
     <button id="sample">Load sample</button>
     <button id="save-sample">Save sample .rlc</button>
-    <button id="compare" disabled>Compare capture</button>
+    <button id="compare" disabled>Compare with…</button>
   </div>
 </nav>
 <div class="busy" id="busy" role="status" hidden></div>
 
 <section id="static" class="architecture-workspace">
   <div id="start" class="start">
-    <p class="start-label">STATIC GRAPHICS RESEARCH &amp; LIVE CAPTURE WORKBENCH</p>
     <h1>Analyze an executable or capture a live frame</h1>
-    <p>Inspect D3D12 / Vulkan graphics references, functions, and disassembly statically on disk, or use <strong>Capture game</strong> to launch an external host executable (or attach where supported) and capture one real frame to <code>.rlc</code>.</p>
+    <p>Inspect graphics calls in an executable or open a frame capture to explore draws, timing, and dependencies.</p>
     <div class="btn-strip">
       <button id="start-capture" class="primary">Capture game</button>
-      <button id="start-open">Analyze executable (static)</button>
+      <button id="start-open">Analyze executable</button>
+      <button id="start-sample">Explore a sample frame</button>
     </div>
-    <p class="muted" style="margin-top:12px">Static analysis reads PE/ELF headers without launching. Runtime captures preserve host-vs-guest separation.</p>
   </div>
   <div id="research" class="research" hidden>
     <section class="research-list">
@@ -280,30 +273,60 @@ $('app').innerHTML = `
   <section class="center">
     <div class="graph-head">
       <div><h1 id="frame-title">Frame explorer</h1><p id="frame-subtitle">Command and resource dependencies</p></div>
-      <div class="zoom"><button id="zoom-out" title="Zoom out">−</button><button id="zoom-reset" title="Reset zoom">100%</button><button id="zoom-in" title="Zoom in">+</button></div>
+      <div class="graph-tabs" aria-label="Frame visualizations">
+        <button id="graph-deps" class="toggle active" aria-pressed="true">Dependencies</button>
+        <button id="graph-time" class="toggle" aria-pressed="false">GPU timeline</button>
+      </div>
     </div>
     <div class="graph-area" id="graph-area">
-      <canvas id="graph" aria-label="Command dependency graph"></canvas>
+      <div id="graph" aria-label="Selected command dependencies"></div>
+      <div id="timeline-wrap" hidden>
+        <p class="graph-note">Current page · Each queue starts at its first displayed timestamp and uses the same duration scale.</p>
+        <div id="timeline" aria-label="GPU timestamp timeline by queue"></div>
+      </div>
       <div id="empty" class="empty">
-        <h2>Open a capture or capture a live frame</h2>
-        <p>Inspect queue work, resource barriers, pipelines, fences, and dependencies.</p>
+        <h2>Explore a frame</h2>
+        <p>Open a capture or try the sample to inspect individual draws.</p>
         <div class="btn-strip" style="justify-content:center">
-          <button id="empty-capture" class="primary">Capture game</button>
-          <button id="empty-open">Choose .rlc file</button>
+          <button id="empty-open" class="primary">Open capture</button>
+          <button id="empty-sample">Load sample</button>
         </div>
       </div>
     </div>
-    <div class="legend"><span><i class="swatch fence"></i> Fence dependency</span><span><i class="swatch resource"></i> Inferred resource producer</span><span><i class="swatch order"></i> Queue order</span></div>
-    <div class="table-head"><b>Commands</b><label class="search"><span>⌕</span><input id="filter" placeholder="Search label, kind, or ID" aria-label="Search commands"><kbd>/</kbd></label><div class="spacer"></div><button id="prev" title="Previous page">‹</button><span id="range">0</span><button id="next" title="Next page">›</button></div>
-    <div class="table-scroll"><table><thead><tr><th>ID</th><th>Operation</th><th>Queue</th><th>GPU duration</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div id="legend" class="legend"><span><i class="swatch fence"></i> Fence dependency</span><span><i class="swatch resource"></i> Inferred resource producer</span><span><i class="swatch order"></i> Queue order</span></div>
+    <div class="table-head">
+      <b>Commands</b>
+      <select id="command-kind" aria-label="Command type">
+        <option value="">All types</option><option value="draw">Draws</option><option value="dispatch">Dispatches</option>
+        <option value="dispatch_rays">Ray dispatches</option><option value="copy">Copies</option><option value="barrier">Barriers</option>
+        <option value="build_acceleration_structure">Acceleration structures</option><option value="present">Presents</option><option value="other">Other</option>
+      </select>
+      <label class="search"><input id="filter" placeholder="Search label or #ID" aria-label="Search commands"><kbd>/</kbd></label>
+      <button id="clear-filter" hidden>Clear filters</button><div class="spacer"></div><button id="prev" title="Previous page">‹</button><span id="range">0</span><button id="next" title="Next page">›</button>
+    </div>
+    <div class="table-scroll" id="command-scroll"><table><thead><tr><th>ID</th><th>Operation</th><th>Queue</th><th>GPU duration</th><th title="Elapsed time between adjacent timestamped commands on this queue">Queue gap</th></tr></thead><tbody id="rows"></tbody></table></div>
   </section>
   <aside class="right" id="frame-right"><div class="section-head">COMMAND INSPECTOR</div><div class="panel-content" id="inspector"></div></aside>
 </main>
 
 <section id="comparison" class="document" hidden>
-  <h1>Frame comparison</h1>
-  <p class="muted">Find the first observed digest difference across matched passes.</p>
+  <div class="compare-header">
+    <div><h1>Compare captures</h1><p class="muted">Compare matched commands, timing, and captured output.</p></div>
+    <div class="btn-strip"><button id="compare-open">Choose candidate</button><button id="compare-sample">Try sample comparison</button></div>
+  </div>
+  <div class="compare-sources">
+    <div class="compare-source"><span class="muted">Baseline</span><strong id="baseline-title">Open a capture to set the baseline</strong></div>
+    <div class="compare-source"><span class="muted">Candidate</span><strong id="candidate-title">Choose a capture</strong><select id="candidate-frame" aria-label="Candidate frame" hidden></select></div>
+  </div>
   <div id="comparison-content"></div>
+  <div id="comparison-table" hidden>
+    <div class="table-head">
+      <b>Matched commands</b><label><input id="compare-changed" type="checkbox"> Timing changes only</label>
+      <div class="spacer"></div><button id="compare-prev" aria-label="Previous matches">‹</button><span id="compare-range"></span><button id="compare-next" aria-label="Next matches">›</button>
+    </div>
+    <div class="table-scroll"><table><thead><tr><th>Baseline</th><th>Candidate</th><th>GPU duration A → B</th><th>Δ GPU duration (B − A)</th><th>Queue gap A → B</th></tr></thead><tbody id="compare-rows"></tbody></table></div>
+  </div>
+  <div id="comparison-details" class="compare-sources" aria-live="polite"></div>
 </section>
 
 <section id="settings" class="document" hidden>
@@ -430,7 +453,6 @@ $('app').innerHTML = `
   </div>
 </section>
 
-<section class="timeline" id="timeline-wrap"><div class="section-head timeline-title">GPU TIMELINE <span>Independent queue clocks</span></div><canvas id="timeline" aria-label="GPU timestamp timeline by queue"></canvas></section>
 <footer><span id="status" role="status">Ready</span><div class="spacer"></div><span id="stats"></span></footer>
 `;
 
@@ -439,12 +461,11 @@ function setTab(which: Tab) {
   for (const key of ['static', 'capture', 'frame', 'comparison', 'settings'] as const) {
     $(key).hidden = key !== which;
   }
-  $('timeline-wrap').hidden = which !== 'frame';
-  $('runtime-actions').hidden = which !== 'frame' && which !== 'comparison';
+  $('runtime-actions').hidden = which !== 'frame';
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach(b =>
     b.classList.toggle('current', b.dataset.tab === which)
   );
-  if (which === 'frame') requestAnimationFrame(draw);
+  if (which === 'frame') renderGraph();
   if (which === 'capture') void refreshRecentCaptures();
   if (which === 'settings') void updateMcpSnippet();
 }
@@ -461,7 +482,8 @@ function operation(label: string, action: () => Promise<void>) {
   void action().catch(report).finally(() => {
     busy = false;
     $('busy').hidden = true;
-    $<HTMLButtonElement>('compare').disabled = !view;
+    $<HTMLButtonElement>('compare').disabled = !view?.frame;
+    $<HTMLButtonElement>('compare-open').disabled = !view?.frame;
   });
 }
 
@@ -482,7 +504,7 @@ function applyTheme(theme: string, scale = 1) {
     delete document.documentElement.dataset.theme;
   }
   document.documentElement.style.setProperty('--ui-scale', String(scale || 1));
-  requestAnimationFrame(draw);
+  scheduleConnectors();
 }
 
 async function load(file: string, frame: string | null = null) {
@@ -496,7 +518,14 @@ async function load(file: string, frame: string | null = null) {
 
 async function install(result: View, title: string, fullPath: string | null = null) {
   view = result;
+  page = { items: [], count: 0 };
+  offset = 0;
+  detail = null;
   filter = '';
+  clearTimeout(debounce);
+  ++query;
+  $<HTMLSelectElement>('command-kind').value = '';
+  resetComparison(result.frame ? title + ' · Frame ' + result.frame : null);
   $<HTMLInputElement>('filter').value = '';
   selected = null;
   ++selectionRequest;
@@ -516,6 +545,7 @@ function renderMeta() {
   $('empty').hidden = !!view;
   $('frames').replaceChildren();
   $('queues').replaceChildren();
+  renderGraph();
   if (!view) {
     capture.append(el('p', 'No capture loaded', 'muted'));
     return;
@@ -528,6 +558,12 @@ function renderMeta() {
   );
   if (m.adapter) capture.append(el('p', m.adapter, 'muted'));
   if (m.guest_sha256) capture.append(el('p', 'Guest SHA-256:', 'muted small'), el('code', m.guest_sha256));
+  if (view.diagnostics.length) {
+    const diagnostics = el('details', undefined, 'dependency-list');
+    diagnostics.append(el('summary', 'Capture diagnostics'));
+    for (const item of view.diagnostics) diagnostics.append(el('strong', item.label), el('p', item.details, 'muted small'));
+    capture.append(diagnostics);
+  }
   if (m.omitted.length) {
     capture.append(el('h3', 'Declared Omissions'));
     for (const o of m.omitted) capture.append(el('p', o, 'muted small'));
@@ -561,23 +597,26 @@ function renderMeta() {
     bytes(view.peak_bytes) + ' peak tracked';
 }
 
-async function populate(at: number) {
+async function populate(at: number, preferredId: string | null = selected) {
   if (!view) return;
   const seq = ++query;
   try {
-    const result = await invoke<Page>('commands', { offset: at, filter });
+    $('clear-filter').hidden = !filter && !$<HTMLSelectElement>('command-kind').value;
+    const result = await invoke<Page>('commands', { offset: at, filter, kind: $<HTMLSelectElement>('command-kind').value });
     if (seq !== query) return;
     page = result;
     offset = at;
     renderCommands();
-    if (!page.items.some(item => item.id === selected)) {
+    if (preferredId && page.items.some(item => item.id === preferredId) && selected !== preferredId) {
+      await select(preferredId, true);
+    } else if (!page.items.some(item => item.id === selected)) {
       selected = null;
       ++selectionRequest;
       renderDetails(null);
       if (page.items[0]) await select(page.items[0].id);
     }
   } catch (error) {
-    report(error);
+    if (seq === query) report(error);
   }
 }
 
@@ -587,13 +626,15 @@ function renderCommands() {
   for (const item of page.items) {
     const tr = el('tr', undefined, item.id === selected ? 'selected' : '');
     tr.tabIndex = 0;
+    tr.dataset.command = item.id;
     const label = el('td');
-    label.append(el('span', human(item.kind), 'type ' + item.kind), el('span', item.label));
+    label.append(el('span', human(item.kind), 'type ' + item.kind), el('span', commandLabel(item)));
     tr.append(
       el('td', String(item.id), 'mono'),
       label,
-      el('td', view?.queues.find(q => q.id === item.queue)?.label ?? String(item.queue), 'muted'),
-      el('td', ns(item.gpu_duration_ns), 'mono')
+      el('td', queueLabel(item), 'muted'),
+      el('td', ns(item.gpu_duration_ns), 'mono'),
+      el('td', ns(item.gpu_gap_ns), 'mono muted')
     );
     tr.onclick = () => void select(item.id);
     tr.onkeydown = e => {
@@ -607,25 +648,56 @@ function renderCommands() {
   if (!page.items.length) {
     const tr = el('tr');
     const td = el('td', view ? 'No commands match.' : 'No commands loaded.', 'muted');
-    td.colSpan = 4;
+    td.colSpan = 5;
     tr.append(td);
     rows.append(tr);
   }
   $('range').textContent = page.count ? (offset + 1) + '–' + Math.min(offset + 100, page.count) + ' / ' + fmt.format(page.count) : '0';
   $<HTMLButtonElement>('prev').disabled = offset === 0;
   $<HTMLButtonElement>('next').disabled = offset + 100 >= page.count;
-  requestAnimationFrame(draw);
+  $('command-scroll').scrollTop = 0;
+  if (graphMode === 'timeline') renderGraph();
 }
 
-async function select(id: string) {
-  selected = id;
-  renderCommands();
+async function jumpToCommand(id: string) {
+  if (page.items.some(item => item.id === id)) {
+    await select(id, true);
+    return;
+  }
+  clearTimeout(debounce);
+  filter = '#' + id;
+  $<HTMLInputElement>('filter').value = filter;
+  $<HTMLSelectElement>('command-kind').value = '';
+  await populate(0, id);
+}
+
+async function select(id: string, reveal = false) {
+  if (selected !== id) {
+    selected = id;
+    for (const row of $('rows').children) {
+      row.classList.toggle('selected', (row as HTMLElement).dataset.command === id);
+    }
+    for (const bar of $('timeline').querySelectorAll<HTMLButtonElement>('[data-command]')) {
+      bar.classList.toggle('active', bar.dataset.command === id);
+    }
+  }
+  if (reveal) {
+    [...$('rows').children].find(row => (row as HTMLElement).dataset.command === id)
+      ?.scrollIntoView({ block: 'nearest' });
+  }
+  if (detail?.command.id === id) return;
+  detail = null;
+  if (graphMode === 'dependencies') renderGraph();
   const seq = ++selectionRequest;
+  $('inspector').replaceChildren(el('p', 'Loading command…', 'muted'));
   try {
     const item = await invoke<Details>('inspect_command', { id });
     if (seq === selectionRequest) renderDetails(item);
   } catch (error) {
-    report(error);
+    if (seq === selectionRequest) {
+      renderDetails(null);
+      report(error);
+    }
   }
 }
 
@@ -636,159 +708,76 @@ function facts(values: [string, string][]) {
 }
 
 function renderDetails(d: Details | null) {
+  detail = d;
+  if (graphMode === 'dependencies') renderGraph();
   const box = $('inspector');
   box.replaceChildren();
+  box.scrollTop = 0;
   if (!d) {
-    box.append(el('p', 'Select a command to view bindings and dependencies.', 'muted'));
+    box.append(el('p', 'Select a command to inspect its timing, waits, and resources.', 'muted'));
     return;
   }
   const c = d.command;
   box.append(
     el('span', human(c.kind), 'pill'),
-    el('h2', c.label || ('Command ' + c.id)),
+    el('h2', commandLabel(c), 'inspector-title'),
     facts([
-      ['Command ID', String(c.id)],
-      ['GPU duration', ns(c.gpu_duration_ns)],
-      ['CPU trace time', ns(c.cpu_ns)],
-      ['Logical transfer', bytes(c.logical_bytes)],
-    ])
+      ['Command', '#' + c.id], ['Queue', queueLabel(c)],
+      ['GPU duration', ns(c.gpu_duration_ns)], ['Queue gap', ns(c.gpu_gap_ns)],
+      ['CPU timestamp', ns(c.cpu_ns)], ['Fence waits', fmt.format(d.wait_count)],
+    ]),
+    el('p', 'Queue gaps measure time between adjacent timed commands on one queue. Fence wait duration is unavailable.', 'muted small'),
+    el('h3', 'Trace pseudocode'), el('pre', traceCode(d), 'trace-code'),
   );
-  if (d.pipeline) {
-    box.append(el('h3', 'Pipeline'), el('p', d.pipeline.label));
+  if (d.pipeline?.shader_hashes.length) {
+    box.append(el('h3', 'Shader hashes'));
     for (const hash of d.pipeline.shader_hashes) box.append(el('code', hash));
   }
   if (d.guest_links?.length) {
-    box.append(el('h3', 'Guest origins'));
+    box.append(el('h3', 'Guest operations'));
     for (const link of d.guest_links) box.append(el('code', link));
   }
-  box.append(el('h3', 'Resources'));
-  for (const { access, resource } of d.resources) {
-    const row = el('div', undefined, 'inspector-row');
-    row.append(el('strong', resource.label), el('small', human(access) + ' · ' + bytes(resource.bytes)));
-    box.append(row);
-  }
-  if (!d.resources.length) box.append(el('p', 'No resource metadata recorded.', 'muted'));
   if (d.dependencies.length) {
-    box.append(el('h3', 'Dependencies'));
-    for (const edge of d.dependencies.slice(0, 20)) {
-      box.append(el('p', edge.before + ' → ' + edge.after + ' · ' + human(edge.kind), 'mono small'));
+    const list = el('details', undefined, 'dependency-list');
+    list.append(el('summary', 'Dependencies (' + fmt.format(d.dependency_count) + ')'));
+    for (const edge of d.dependencies) {
+      const id = edge.neighbor.id;
+      const button = el('button', (edge.after === c.id ? 'From #' : 'To #') + id + ' · ' + human(edge.kind));
+      button.onclick = () => void jumpToCommand(id);
+      list.append(button);
     }
+    if (d.dependency_count > d.dependencies.length) list.append(el('p', 'Showing the first 128 edges.', 'muted'));
+    box.append(list);
   }
-  for (const snapshot of d.snapshots) box.append(el('h3', 'Output digest'), el('code', snapshot.sha256));
-  if (view?.diagnostics.length) {
-    box.append(el('h3', 'Diagnostics'));
-    for (const item of view.diagnostics.slice(0, 10)) box.append(el('strong', item.label), el('p', item.details, 'muted'));
+  if (d.snapshots.length) {
+    box.append(el('h3', 'Output digests'));
+    for (const snapshot of d.snapshots) box.append(el('code', snapshot.sha256));
   }
 }
 
-let nodes: { id: string; x: number; y: number; w: number; h: number }[] = [];
-function canvas(id: string) {
-  const c = $<HTMLCanvasElement>(id);
-  const bounds = c.getBoundingClientRect();
-  const ratio = Math.min(devicePixelRatio || 1, 2);
-  c.width = Math.max(1, Math.round(bounds.width * ratio));
-  c.height = Math.max(1, Math.round(bounds.height * ratio));
-  const ctx = c.getContext('2d');
-  if (!ctx) return null;
-  ctx.scale(ratio, ratio);
-  return { ctx, w: bounds.width, h: bounds.height };
+function scheduleConnectors() {
+  if (connectorFrame) return;
+  connectorFrame = requestAnimationFrame(() => {
+    connectorFrame = 0;
+    if (tab === 'frame' && graphMode === 'dependencies') drawConnectors?.();
+  });
 }
-function colour(name: string) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-}
-function draw() {
-  if (tab !== 'frame') return;
-  const graph = canvas('graph');
-  if (graph) {
-    const { ctx, w, h } = graph;
-    nodes = [];
-    ctx.fillStyle = colour('--grid');
-    for (let x = 14; x < w; x += 18) for (let y = 14; y < h; y += 18) ctx.fillRect(x, y, 1, 1);
-    const cmds = page.items.slice(0, 24);
-    const step = 180 * zoom;
-    const nw = 150 * zoom;
-    const nh = 60 * zoom;
-    const cols = Math.max(1, Math.floor((w - 52) / step));
-    nodes = cmds.map((c, i) => ({
-      id: c.id, x: 26 + (i % cols) * step, y: 30 + Math.floor(i / cols) * 86 * zoom, w: nw, h: nh,
-    })).filter(n => n.y + n.h < h - 16);
-    const points = new Map(nodes.map(node => [node.id, node]));
-    for (const edge of page.edges) {
-      const a = points.get(edge.before);
-      const b = points.get(edge.after);
-      if (!a || !b) continue;
-      ctx.strokeStyle = colour(edge.kind === 'fence' ? '--accent' : edge.kind === 'resource_producer' ? '--purple' : '--line-bright');
-      ctx.setLineDash(edge.kind === 'resource_producer' ? [4, 4] : []);
-      ctx.lineWidth = edge.kind === 'fence' ? 2 : 1;
-      const x = a.x + a.w;
-      const y = a.y + a.h / 2;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.bezierCurveTo(x + 16, y, b.x - 16, b.y + b.h / 2, b.x, b.y + b.h / 2);
-      ctx.stroke();
-    }
-    ctx.setLineDash([]);
-    for (const n of nodes) {
-      const c = cmds.find(x => x.id === n.id)!;
-      ctx.fillStyle = colour(n.id === selected ? '--selected' : '--panel-raised');
-      ctx.strokeStyle = colour(n.id === selected ? '--accent' : '--line-bright');
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(n.x + 0.5, n.y + 0.5, n.w, n.h, 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = colour('--accent');
-      ctx.font = Math.round(10 * zoom) + 'px Consolas, monospace';
-      ctx.fillText(human(c.kind).toUpperCase(), n.x + 9, n.y + 17 * zoom, n.w - 18);
-      ctx.fillStyle = colour('--text');
-      ctx.font = Math.round(12 * zoom) + 'px Segoe UI, sans-serif';
-      ctx.fillText(c.label || ('Command ' + n.id), n.x + 9, n.y + 36 * zoom, n.w - 18);
-      ctx.fillStyle = colour('--muted');
-      ctx.font = Math.round(10 * zoom) + 'px Consolas, monospace';
-      ctx.fillText('#' + n.id + '  ' + ns(c.gpu_duration_ns), n.x + 9, n.y + 51 * zoom, n.w - 18);
-    }
-    if (nodes.length < page.items.length) {
-      ctx.fillStyle = colour('--muted');
-      ctx.font = '11px Segoe UI';
-      ctx.fillText('Showing ' + nodes.length + ' on canvas. Browse the command table below for all ' + fmt.format(page.count) + ' commands.', 20, h - 9, w - 40);
-    }
+
+function renderGraph() {
+  const overview = graphMode === 'dependencies';
+  $('graph').hidden = !view || !overview;
+  $('legend').hidden = !view || !overview;
+  $('timeline-wrap').hidden = !view || overview;
+  for (const [id, active] of [['graph-deps', overview], ['graph-time', !overview]] as const) {
+    $(id).classList.toggle('active', active);
+    $(id).setAttribute('aria-pressed', String(active));
   }
-  const timeline = canvas('timeline');
-  if (!timeline) return;
-  const { ctx, w, h } = timeline;
-  ctx.font = '11px Segoe UI';
-  ctx.fillStyle = colour('--muted');
-  if (!view) {
-    ctx.fillText('No timestamps loaded', 18, 24);
-    return;
-  }
-  let timed = false;
-  for (const [index, q] of view.queues.slice(0, 4).entries()) {
-    const y = 18 + index * 24;
-    const start = 155;
-    if (y > h - 8) break;
-    ctx.fillStyle = colour('--muted');
-    ctx.fillText(q.label, 16, y + 4, 130);
-    ctx.strokeStyle = colour('--line');
-    ctx.beginPath();
-    ctx.moveTo(start, y);
-    ctx.lineTo(w - 20, y);
-    ctx.stroke();
-    const commands = page.items.filter(v => v.queue === q.id && v.gpu_begin !== null && v.gpu_end !== null);
-    if (!commands.length) continue;
-    timed = true;
-    const times = commands.map(c => ({ id: c.id, begin: BigInt(c.gpu_begin!), end: BigInt(c.gpu_end!) }));
-    const min = times.reduce((x, t) => (t.begin < x ? t.begin : x), times[0].begin);
-    const max = times.reduce((x, t) => (t.end > x ? t.end : x), times[0].end);
-    const scale = (w - start - 20) / Math.max(1, Number(max - min));
-    for (const c of times) {
-      ctx.fillStyle = colour(c.id === selected ? '--accent' : q.kind === 'compute' ? '--purple' : '--blue');
-      ctx.fillRect(start + Number(c.begin - min) * scale, y - 5, Math.max(2, Number(c.end - c.begin) * scale), 10);
-    }
-  }
-  if (!timed) {
-    ctx.fillStyle = colour('--muted');
-    ctx.fillText('No GPU hardware timestamps recorded for this page (CPU trace times & command order shown above).', 155, 36);
+  if (!view) return;
+  if (overview) {
+    drawConnectors = dependencyGraph($('graph'), detail, id => void jumpToCommand(id));
+    scheduleConnectors();
+  } else {
+    timingTimeline($('timeline'), page.items, selected, id => void jumpToCommand(id));
   }
 }
 
@@ -939,27 +928,147 @@ async function showFunction(rva: number) {
   }
 }
 
+function resetComparison(baseline: string | null) {
+  compareState = null;
+  ++compareQuery;
+  ++compareSelection;
+  $('baseline-title').textContent = baseline ?? 'Open a capture to set the baseline';
+  $('candidate-title').textContent = 'Choose a capture';
+  $('candidate-frame').hidden = true;
+  $('comparison-table').hidden = true;
+  $<HTMLButtonElement>('compare-open').disabled = baseline === null;
+  $<HTMLInputElement>('compare-changed').checked = false;
+  $('comparison-content').replaceChildren();
+  $('comparison-details').replaceChildren();
+}
+
+async function runComparison(file: string | null, frame: string | null = null) {
+  const result = await invoke<Comparison>('compare_capture', { path: file, frame });
+  comparePath = file;
+  const compareTitle = file?.split(/[\\/]/).at(-1) ?? 'Sample B (authored)';
+  compareState = result;
+  ++compareSelection;
+  $('comparison-details').replaceChildren();
+  $('candidate-title').textContent = compareTitle;
+  const select = $<HTMLSelectElement>('candidate-frame');
+  select.replaceChildren(...result.candidate_frames.map(frame => {
+    const option = el('option', frame.label + ' · #' + frame.id);
+    option.value = frame.id;
+    return option;
+  }));
+  select.value = result.candidate_frame ?? '';
+  select.hidden = result.candidate_frames.length < 2;
+  renderCompare(result);
+  setTab('comparison');
+  await comparePage(0);
+  $('status').textContent = 'Comparison complete';
+}
+
 function renderCompare(c: Comparison) {
   const box = $('comparison-content');
-  const d = c.first_observed_difference;
-  box.replaceChildren(
-    facts([
-      ['Same guest executable', c.same_guest_binary === null ? 'Unavailable' : c.same_guest_binary ? 'Yes' : 'No'],
-      ['Matched snapshot keys', fmt.format(c.comparable_snapshots)],
-    ])
+  const summary = el('div', undefined, 'compare-summary');
+  summary.append(
+    el('strong', fmt.format(c.matches) + ' matched commands'),
+    el('span', fmt.format(c.baseline_total - c.matches) + ' unmatched on baseline'),
+    el('span', fmt.format(c.candidate_total - c.matches) + ' unmatched on candidate'),
+    el('span', fmt.format(c.comparable_snapshots) + ' comparable output digests'),
+    el('span', c.same_guest_binary === null ? 'Guest identity unavailable' :
+      c.same_guest_binary ? 'Same guest executable' : 'Different guest executables'),
   );
+  box.replaceChildren(summary);
+  $('comparison-table').hidden = false;
+  const d = c.first_observed_difference;
   if (d) {
-    box.append(
-      el('h2', 'First observed difference'),
+    const change = el('details', undefined, 'digest-change');
+    change.append(
+      el('summary', 'First output difference · ' + d.resource + ' · #' + d.left_command + ' → #' + d.right_command),
       facts([
-        ['Resource', d.resource],
-        ['Correspondence', d.correspondence],
-        ['Left command', String(d.left_command)],
-        ['Right command', String(d.right_command)],
+        ['Matched by', d.correspondence], ['Baseline SHA-256', d.left_digest], ['Candidate SHA-256', d.right_digest],
       ])
     );
+    const inspect = el('button', 'Inspect baseline command #' + d.left_command);
+    inspect.onclick = () => {
+      setTab('frame');
+      void jumpToCommand(d.left_command);
+    };
+    change.append(inspect);
+    box.append(change);
   } else {
-    box.append(el('p', c.comparable_snapshots ? 'Matching digests for the compared snapshots.' : 'No comparable snapshots.', 'muted'));
+    box.append(el('p', c.comparable_snapshots ?
+      fmt.format(c.comparable_snapshots) + ' matched output digests agree.' :
+      'No comparable output digests were recorded.', 'muted'));
+  }
+}
+
+async function comparePage(at: number) {
+  if (!compareState) return;
+  const seq = ++compareQuery;
+  ++compareSelection;
+  $('comparison-details').replaceChildren();
+  const changed = $<HTMLInputElement>('compare-changed').checked;
+  try {
+    const result = await invoke<ComparePage>('comparison_page', { offset: at, changed });
+    if (seq !== compareQuery) return;
+    compareOffset = at;
+    const rows = $('compare-rows');
+    rows.replaceChildren();
+    for (const pair of result.items) {
+      const { left, right } = pair;
+      const row = el('tr');
+      const button = el('button', commandLabel(left), 'compare-command');
+      const basis = pair.basis === 'guest_operation' ? 'Guest operation' :
+        pair.basis === 'queue_sequence' ? 'Identical queue order' : 'Unique label and type';
+      button.onclick = () => void comparePair(pair, row);
+      const base = el('td');
+      base.append(button, el('small', '#' + left.id + ' · ' + queueLabel(left), 'muted'),
+        el('small', basis, 'muted'));
+      const candidate = el('td', commandLabel(right));
+      candidate.append(el('small', '#' + right.id + ' · ' + queueLabel(right), 'muted'));
+      const delta = left.gpu_duration_ns === null || right.gpu_duration_ns === null ? null : right.gpu_duration_ns - left.gpu_duration_ns;
+      row.append(base, candidate, el('td', ns(left.gpu_duration_ns) + ' → ' + ns(right.gpu_duration_ns), 'mono'),
+        el('td', delta === null ? '—' : (delta > 0 ? '+' : delta < 0 ? '−' : '') + ns(Math.abs(delta)),
+          'mono ' + (delta === null || delta === 0 ? '' : delta < 0 ? 'faster' : 'slower')),
+        el('td', ns(left.gpu_gap_ns) + ' → ' + ns(right.gpu_gap_ns), 'mono'));
+      rows.append(row);
+    }
+    if (!result.items.length) {
+      const row = el('tr');
+      const cell = el('td', changed ? 'No measured timing changes in matched commands.' :
+        'No command matches. Try captures from the same scene with similar recorded commands.', 'muted');
+      cell.colSpan = 5;
+      row.append(cell);
+      rows.append(row);
+    }
+    $('compare-range').textContent = result.count ? (at + 1) + '–' + Math.min(at + 50, result.count) + ' / ' + fmt.format(result.count) : '0';
+    $<HTMLButtonElement>('compare-prev').disabled = at === 0;
+    $<HTMLButtonElement>('compare-next').disabled = at + 50 >= result.count;
+  } catch (error) {
+    if (seq === compareQuery) report(error);
+  }
+}
+
+async function comparePair(pair: ComparePair, row: HTMLElement) {
+  const seq = ++compareSelection;
+  for (const candidate of $('compare-rows').children) candidate.classList.toggle('selected', candidate === row);
+  const target = $('comparison-details');
+  target.replaceChildren(el('p', 'Loading command pair…', 'muted'));
+  try {
+    const details = await invoke<{ left: Details; right: Details }>('compare_commands', { index: pair.index });
+    if (seq !== compareSelection) return;
+    target.replaceChildren();
+    for (const [label, d] of [['Baseline', details.left], ['Candidate', details.right]] as const) {
+      const side = el('section', undefined, 'compare-source');
+      side.append(el('span', label, 'muted'), el('h2', commandLabel(d.command)),
+        el('p', '#' + d.command.id + ' · ' + queueLabel(d.command), 'mono muted'),
+        el('pre', traceCode(d), 'trace-code'));
+      target.append(side);
+    }
+    target.scrollIntoView({ block: 'nearest' });
+  } catch (error) {
+    if (seq === compareSelection) {
+      target.replaceChildren();
+      report(error);
+    }
   }
 }
 
@@ -1293,19 +1402,21 @@ const binaryAction = () =>
 
 $('go-capture').onclick = () => setTab('capture');
 $('start-capture').onclick = () => setTab('capture');
-$('empty-capture').onclick = () => setTab('capture');
 $('open-rlc').onclick = openRlcAction;
-$('open').onclick = openRlcAction;
 $('empty-open').onclick = openRlcAction;
 $('binary').onclick = binaryAction;
 $('start-open').onclick = binaryAction;
 
-$('sample').onclick = () =>
+const openSample = () =>
   operation('Generating authored sample…', async () => {
     const r = await invoke<View>('open_sample');
     path = null;
     await install(r, 'Authored sample');
   });
+$('sample').onclick = openSample;
+$('start-sample').onclick = openSample;
+$('empty-sample').onclick = openSample;
+
 $('open-project').onclick = () =>
   operation('Opening static research project…', async () => {
     const f = await choose('RenderLab static project', ['rlab']);
@@ -1331,28 +1442,44 @@ $('save-sample').onclick = () =>
       $('status').textContent = 'Sample capture saved';
     }
   });
-$('compare').onclick = () =>
-  operation('Comparing captured output digests…', async () => {
-    const f = await choose('RenderLab captures', ['rlc']);
-    if (f) {
-      renderCompare(await invoke<Comparison>('compare_capture', { path: f }));
-      setTab('comparison');
-      $('status').textContent = 'Comparison complete';
+const chooseCandidate = () => operation('Comparing captures…', async () => {
+  const file = await choose('RenderLab captures', ['rlc']);
+  if (file) await runComparison(file);
+});
+$('compare').onclick = chooseCandidate;
+$('compare-open').onclick = chooseCandidate;
+$('compare-sample').onclick = () => operation('Loading sample comparison…', async () => {
+  const baseline = await invoke<View>('open_sample');
+  path = null;
+  await install(baseline, 'Sample A (authored)');
+  await runComparison(null);
+});
+$<HTMLSelectElement>('candidate-frame').onchange = e => {
+  const frame = (e.target as HTMLSelectElement).value;
+  operation('Comparing candidate frame…', async () => {
+    try {
+      await runComparison(comparePath, frame);
+    } finally {
+      $<HTMLSelectElement>('candidate-frame').value = compareState?.candidate_frame ?? '';
     }
   });
+};
+$('compare-changed').onchange = () => void comparePage(0);
+$('compare-prev').onclick = () => void comparePage(Math.max(0, compareOffset - 50));
+$('compare-next').onclick = () => void comparePage(compareOffset + 50);
 
 // Dock toggles matching ShaderLab
 $('dock-explorer').onclick = () => {
   showExplorerDock = !showExplorerDock;
   $('dock-explorer').classList.toggle('active', showExplorerDock);
   $('frame').classList.toggle('no-left', !showExplorerDock);
-  requestAnimationFrame(draw);
+  scheduleConnectors();
 };
 $('dock-inspector').onclick = () => {
   showInspectorDock = !showInspectorDock;
   $('dock-inspector').classList.toggle('active', showInspectorDock);
   $('frame').classList.toggle('no-right', !showInspectorDock);
-  requestAnimationFrame(draw);
+  scheduleConnectors();
 };
 
 // Cycle themes from toolbar
@@ -1517,24 +1644,23 @@ $('next').onclick = () => void populate(offset + 100);
 let debounce = 0;
 $<HTMLInputElement>('filter').oninput = e => {
   filter = (e.target as HTMLInputElement).value;
+  ++query;
   clearTimeout(debounce);
   debounce = window.setTimeout(() => void populate(0), 100);
 };
-function setZoom(next: number) {
-  zoom = Math.min(1.7, Math.max(0.7, next));
-  $('zoom-reset').textContent = Math.round(zoom * 100) + '%';
-  draw();
-}
-$('zoom-out').onclick = () => setZoom(zoom - 0.1);
-$('zoom-reset').onclick = () => setZoom(1);
-$('zoom-in').onclick = () => setZoom(zoom + 0.1);
-$('graph').onclick = e => {
-  const b = $('graph').getBoundingClientRect();
-  const x = e.clientX - b.x;
-  const y = e.clientY - b.y;
-  const node = nodes.find(n => x >= n.x && x <= n.x + n.w && y >= n.y && y <= n.y + n.h);
-  if (node) void select(node.id);
+$('command-kind').onchange = () => {
+  clearTimeout(debounce);
+  void populate(0);
 };
+$('clear-filter').onclick = () => {
+  clearTimeout(debounce);
+  filter = '';
+  $<HTMLInputElement>('filter').value = '';
+  $<HTMLSelectElement>('command-kind').value = '';
+  void populate(0);
+};
+$('graph-deps').onclick = () => { graphMode = 'dependencies'; renderGraph(); };
+$('graph-time').onclick = () => { graphMode = 'timeline'; renderGraph(); };
 $('divider').onpointerdown = e => {
   const d = $('divider');
   d.setPointerCapture(e.pointerId);
@@ -1554,10 +1680,10 @@ document.addEventListener('keydown', e => {
     $('filter').focus();
   }
 });
-new ResizeObserver(() => requestAnimationFrame(draw)).observe($('graph-area'));
+new ResizeObserver(scheduleConnectors).observe($('graph-area'));
 
 $('static-content').append(el('p', 'Choose a PE or ELF file to inspect.', 'muted'));
-$('comparison-content').append(el('p', 'Open a capture, then choose Compare capture.', 'muted'));
+resetComparison(null);
 renderMeta();
 renderCommands();
 renderDetails(null);

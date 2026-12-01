@@ -3,11 +3,11 @@
 RenderLab is a local graphics reverse-engineering workbench combining static binary inspection with generic live frame capture (D3D12 & Vulkan) into versioned `.rlc` captures.
 
 **Workspaces:**
-- **1 Architecture**: Static PE32/PE32+/ELF inspection on disk (`renderlab static`, `renderlab research`), graphics API references, call edges, disassembly, and embedded DXBC shader candidates without launching executables.
-- **2 Capture game**: Runtime-independent live capture launcher and process attacher supporting **D3D12** (`renderlab_capture.dll` COM vtable + API hooks) and **Vulkan** (`VK_LAYER_RENDERLAB_capture`), separate host/guest selection (`game_scarlett_master.exe`), clear API/attach diagnostics, one-frame capture trigger (`F11` / UI button), and automatic `.rlc` opening.
-- **3 Runtime captures**: Command dependency graph, frame/queue timeline, resource bindings, pipeline/shader hashes, barriers, fences, and declared omissions.
-- **4 Frame comparison**: Cross-capture pass/digest comparison using guest executable SHA-256 and command matching.
-- **5 Settings & MCP**: Persistent settings (`%LOCALAPPDATA%\RenderLab\settings.json`), capture hotkeys/budgets/theme switcher (ShaderLab Dark, Teal Dark, Light), and interactive stdio MCP server setup + live handshake verification.
+- **Architecture** inspects graphics-related code in an executable.
+- **Live capture** records a frame from a supported host.
+- **Frame explorer** shows draws and other commands, their dependencies, and queue timing.
+- **Compare** puts matched commands and observed output differences side by side.
+- **Settings** configures capture defaults and MCP.
 
 ## Build and run
 
@@ -24,6 +24,29 @@ Outputs in `target/release/`:
 - `renderlab.exe` (CLI + MCP stdio server)
 - `renderlab-desktop.exe` (Desktop GUI)
 - `renderlab_capture.dll` (Generic D3D12 hook + Vulkan explicit capture layer)
+
+## Inspect and compare frames
+
+1. Open a capture or select **Explore a sample frame** on the home screen.
+2. Select a command to see its trace pseudocode, recorded fence waits, pipeline,
+   and resources. Click a related command in the graph to follow the dependency
+   across pages. Use **GPU timeline** to view timed work on each queue.
+3. Choose **Compare with…** to select a candidate against the current frame.
+   Click a matched command for side-by-side pseudocode, or enable **Timing
+   changes only** to show pairs with measured timing differences. **Compare →
+   Try sample comparison** loads two authored frames with a deliberate change.
+
+Trace pseudocode summarizes recorded operations. Shader hashes identify recorded
+shaders, while shaders and parameters absent from the capture remain unavailable.
+Queue gap is the measured interval between immediately adjacent captured commands
+with timestamps on the same queue and clock. Recorded fence waits show the
+requested value and any resolved signaling command. Their duration remains unknown.
+The GPU timeline uses a separate time origin for each queue.
+
+Comparison uses shared guest operation IDs, unique labels and command types, or
+position in identical command sequences on uniquely identified queues. Queue
+sequence matches indicate the same recorded order. Output comparison requires
+comparable recorded digests.
 
 ## CLI workflows
 

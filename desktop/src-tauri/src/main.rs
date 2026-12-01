@@ -1,8 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use renderlab_core::{analysis, binary, live_capture, settings};
+use renderlab_core::{analysis, binary, live_capture, review, settings};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -10,7 +11,60 @@ use std::sync::{Arc, Mutex};
 use tauri::State;
 
 #[derive(Default)]
-struct Workspace(Mutex<Option<Arc<analysis::Report>>>);
+struct Workspace(Mutex<Option<Arc<Capture>>>);
+
+struct Capture {
+    report: analysis::Report,
+    commands: HashMap<u64, usize>,
+    edges: HashMap<u64, Vec<usize>>,
+    snapshots: HashMap<u64, Vec<usize>>,
+    gaps: HashMap<u64, u64>,
+}
+
+impl Capture {
+    fn new(report: analysis::Report) -> Self {
+        let mut capture = Self {
+            report,
+            commands: HashMap::new(),
+            edges: HashMap::new(),
+            snapshots: HashMap::new(),
+            gaps: HashMap::new(),
+        };
+        if let Some(frame) = &capture.report.frame {
+            capture.gaps = review::queue_gaps(frame);
+            capture.commands.extend(
+                frame
+                    .commands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cmd)| (cmd.id, i)),
+            );
+            for (i, edge) in frame.dependencies.iter().enumerate() {
+                capture.edges.entry(edge.before).or_default().push(i);
+                if edge.after != edge.before {
+                    capture.edges.entry(edge.after).or_default().push(i);
+                }
+            }
+            for (i, snapshot) in frame.snapshots.iter().enumerate() {
+                capture
+                    .snapshots
+                    .entry(snapshot.command)
+                    .or_default()
+                    .push(i);
+            }
+        }
+        capture
+    }
+}
+
+struct ComparisonSession {
+    baseline: Arc<Capture>,
+    candidate: Capture,
+    pairs: Vec<review::CommandPair>,
+}
+
+#[derive(Default)]
+struct ComparisonWorkspace(Mutex<Option<Arc<ComparisonSession>>>);
 
 #[derive(Serialize)]
 struct CaptureView<'a> {
@@ -29,7 +83,7 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn current(workspace: &Workspace) -> Result<Arc<analysis::Report>, String> {
+fn current(workspace: &Workspace) -> Result<Arc<Capture>, String> {
     workspace
         .0
         .lock()
@@ -43,35 +97,44 @@ async fn open_capture(
     path: String,
     frame: Option<String>,
     workspace: State<'_, Workspace>,
+    comparison: State<'_, ComparisonWorkspace>,
 ) -> Result<Value, String> {
     let frame = frame
         .map(|value| value.parse::<u64>())
         .transpose()
         .map_err(error)?;
     let report = tauri::async_runtime::spawn_blocking(move || {
-        analysis::analyze(&PathBuf::from(path), frame)
+        analysis::analyze(&PathBuf::from(path), frame).map(Capture::new)
     })
     .await
     .map_err(error)?
     .map_err(error)?;
-    install(report, &workspace)
+    install(report, &workspace, &comparison)
 }
 
 #[tauri::command]
-async fn open_sample(workspace: State<'_, Workspace>) -> Result<Value, String> {
+async fn open_sample(
+    workspace: State<'_, Workspace>,
+    comparison: State<'_, ComparisonWorkspace>,
+) -> Result<Value, String> {
     let report = tauri::async_runtime::spawn_blocking(|| {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("sample.rlc");
         renderlab_core::sample::write(&path, false)?;
-        analysis::analyze(&path, None)
+        analysis::analyze(&path, None).map(Capture::new)
     })
     .await
     .map_err(error)?
     .map_err(error)?;
-    install(report, &workspace)
+    install(report, &workspace, &comparison)
 }
 
-fn install(report: analysis::Report, workspace: &Workspace) -> Result<Value, String> {
+fn install(
+    capture: Capture,
+    workspace: &Workspace,
+    comparison: &ComparisonWorkspace,
+) -> Result<Value, String> {
+    let report = &capture.report;
     let view = serde_json::to_value(CaptureView {
         metadata: &report.metadata,
         frame: report.frame.as_ref().map(|frame| frame.id.to_string()),
@@ -103,84 +166,119 @@ fn install(report: analysis::Report, workspace: &Workspace) -> Result<Value, Str
         diagnostics: &report.diagnostics[..report.diagnostics.len().min(50)],
     })
     .map_err(error)?;
-    *workspace.0.lock().map_err(error)? = Some(Arc::new(report));
+    *workspace.0.lock().map_err(error)? = Some(Arc::new(capture));
+    *comparison.0.lock().map_err(error)? = None;
     Ok(view)
 }
 
 #[tauri::command]
-fn commands(
+async fn commands(
     workspace: State<'_, Workspace>,
     offset: usize,
     filter: String,
+    kind: String,
 ) -> Result<Value, String> {
-    let report = current(&workspace)?;
-    let Some(frame) = &report.frame else {
-        return Ok(json!({"items":[],"edges":[],"count":0}));
-    };
-    let needle = filter.chars().take(128).collect::<String>().to_lowercase();
-    let matches = |command: &&analysis::Command| {
-        needle.is_empty()
-            || command.label.to_lowercase().contains(&needle)
-            || command.id.to_string() == needle
-            || format!("{:?}", command.kind).to_lowercase() == needle
-    };
-    let count = frame.commands.iter().filter(matches).count();
-    let items: Vec<_> = frame
-        .commands
-        .iter()
-        .filter(matches)
-        .skip(offset)
-        .take(100)
-        .collect();
-    let ids: std::collections::BTreeSet<_> = items.iter().map(|cmd| cmd.id).collect();
-    let edges: Vec<_> = frame
-        .dependencies
-        .iter()
-        .filter(|edge| ids.contains(&edge.before) && ids.contains(&edge.after))
-        .take(1000)
-        .collect();
-    Ok(json!({
-        "items":items.into_iter().map(command_row).collect::<Vec<_>>(),
-        "edges":edges.into_iter().map(edge_row).collect::<Vec<_>>(),"count":count
-    }))
+    let capture = current(&workspace)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(frame) = &capture.report.frame else {
+            return json!({"items":[],"count":0});
+        };
+        let needle = filter
+            .chars()
+            .take(128)
+            .collect::<String>()
+            .trim()
+            .to_lowercase();
+        let id_query = needle.strip_prefix('#');
+        let mut items = Vec::new();
+        let mut count = 0;
+        for command in &frame.commands {
+            if !kind.is_empty() && kind != command_kind(command.kind) {
+                continue;
+            }
+            let matches = match id_query {
+                Some(id) => command.id.to_string() == id,
+                None => {
+                    needle.is_empty()
+                        || command.label.to_lowercase().contains(&needle)
+                        || command.id.to_string() == needle
+                        || command_kind(command.kind).contains(&needle)
+                }
+            };
+            if matches {
+                if count >= offset && items.len() < 100 {
+                    items.push(command_row(command, &capture));
+                }
+                count += 1;
+            }
+        }
+        json!({"items":items,"count":count})
+    })
+    .await
+    .map_err(error)
+}
+
+fn command_kind(kind: renderlab_core::capture::CommandKind) -> &'static str {
+    use renderlab_core::capture::CommandKind::*;
+    match kind {
+        Draw => "draw",
+        Dispatch => "dispatch",
+        Copy => "copy",
+        Barrier => "barrier",
+        DispatchRays => "dispatch_rays",
+        BuildAccelerationStructure => "build_acceleration_structure",
+        Present => "present",
+        Other => "other",
+    }
 }
 
 #[tauri::command]
 fn inspect_command(workspace: State<'_, Workspace>, id: String) -> Result<Value, String> {
     let id: u64 = id.parse().map_err(error)?;
-    let report = current(&workspace)?;
-    let frame = report
-        .frame
-        .as_ref()
-        .ok_or("Capture has no selected frame.")?;
-    let command = frame
-        .commands
+    let capture = current(&workspace)?;
+    let index = *capture.commands.get(&id).ok_or("Command unavailable.")?;
+    Ok(details(&capture, index))
+}
+
+fn details(capture: &Capture, index: usize) -> Value {
+    let report = &capture.report;
+    let frame = report.frame.as_ref().expect("indexed capture has a frame");
+    let command = &frame.commands[index];
+    let id = command.id;
+    let resources = command.accesses.iter().take(256).map(|access| {
+        let resource = report.resources.binary_search_by_key(&access.resource, |info| info.id)
+            .ok().map(|i| &report.resources[i]);
+        json!({"id":access.resource.to_string(), "access":access.mode, "resource":resource.map(|resource| json!({
+            "label":short(&resource.label),"bytes":resource.bytes
+        }))})
+    }).collect::<Vec<_>>();
+    let dependency_indices = capture
+        .edges
+        .get(&id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let dependencies = dependency_indices
         .iter()
-        .find(|command| command.id == id)
-        .ok_or("Command unavailable.")?;
-    let resources = command
-        .accesses
-        .iter()
-        .take(256)
-        .filter_map(|access| {
-            let index = report
-                .resources
-                .binary_search_by_key(&access.resource, |info| info.id)
-                .ok()?;
-            Some(json!({"access":access.mode, "resource":&report.resources[index]}))
+        .take(128)
+        .map(|&i| {
+            let edge = &frame.dependencies[i];
+            let neighbor = if edge.before == id {
+                edge.after
+            } else {
+                edge.before
+            };
+            let other = &frame.commands[capture.commands[&neighbor]];
+            json!({"before":edge.before.to_string(),"after":edge.after.to_string(),"kind":edge.kind,
+            "neighbor":command_row(other, capture)})
         })
         .collect::<Vec<_>>();
-    let dependencies = frame
-        .dependencies
-        .iter()
-        .filter(|edge| edge.before == id || edge.after == id)
-        .take(128)
-        .collect::<Vec<_>>();
-    let snapshots = frame
+    let snapshots = capture
         .snapshots
-        .iter()
-        .filter(|snapshot| snapshot.command == id)
+        .get(&id)
+        .into_iter()
+        .flatten()
         .take(64)
+        .map(|&i| &frame.snapshots[i])
         .collect::<Vec<_>>();
     let pipeline = command
         .pipeline
@@ -190,27 +288,48 @@ fn inspect_command(workspace: State<'_, Workspace>, id: String) -> Result<Value,
                 .binary_search_by_key(&id, |value| value.id)
                 .ok()
         })
-        .map(|index| &report.pipelines[index]);
-    Ok(json!({
-        "command": command_row(command), "resources":resources, "dependencies":dependencies.into_iter().map(edge_row).collect::<Vec<_>>(),
-        "guest_links":frame.guest_links.get(&id), "snapshots":snapshots, "pipeline": pipeline,
-    }))
+        .map(|i| &report.pipelines[i]);
+    let waits = frame
+        .fence_waits
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .take(128)
+        .map(|wait| {
+            json!({
+                "fence":wait.fence.to_string(), "value":wait.value.to_string(),
+                "signal":wait.signaling_command.map(|id| id.to_string()),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "command": command_row(command, capture), "resources":resources, "dependencies":dependencies,
+        "dependency_count":dependency_indices.len(), "access_count":command.accesses.len(),
+        "wait_count":frame.fence_waits.get(&id).map_or(0, Vec::len), "waits":waits,
+        "guest_links":frame.guest_links.get(&id).map(|links| &links[..links.len().min(64)]),
+        "snapshots":snapshots, "pipeline":pipeline,
+    })
 }
 
 fn short(text: &str) -> String {
     text.chars().take(512).collect()
 }
 
-fn command_row(command: &analysis::Command) -> Value {
+fn command_row(command: &analysis::Command, capture: &Capture) -> Value {
+    let report = &capture.report;
+    let queue_label = report
+        .queues
+        .binary_search_by_key(&command.queue, |q| q.id)
+        .ok()
+        .map(|i| short(&report.queues[i].label));
     json!({
         "id":command.id.to_string(),"queue":command.queue.to_string(),"kind":command.kind,"label":short(&command.label),
+        "queue_label":queue_label,"gpu_gap_ns":capture.gaps.get(&command.id),
+        "gpu_frequency_hz":command.gpu_frequency_hz.map(|v| v.to_string()),
+        "pipeline_id":command.pipeline.map(|id| id.to_string()),
         "gpu_duration_ns":command.gpu_duration_ns, "cpu_ns":command.cpu_ns, "logical_bytes":command.logical_bytes,
         "gpu_begin":command.gpu_begin.map(|v| v.to_string()),"gpu_end":command.gpu_end.map(|v| v.to_string()),
     })
-}
-
-fn edge_row(edge: &analysis::Dependency) -> Value {
-    json!({"before":edge.before.to_string(),"after":edge.after.to_string(),"kind":edge.kind})
 }
 
 #[derive(Default)]
@@ -319,22 +438,115 @@ async fn save_sample(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn compare_capture(path: String, workspace: State<'_, Workspace>) -> Result<Value, String> {
-    let left = current(&workspace)?;
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        let right = analysis::analyze(&PathBuf::from(path), None)?;
-        analysis::compare(&left, &right)
-    })
-    .await
-    .map_err(error)?
-    .map_err(error)?;
-    Ok(json!({
-        "same_guest_binary":report.same_guest_binary,"comparable_snapshots":report.comparable_snapshots,
-        "first_observed_difference":report.first_observed_difference.map(|difference| json!({
-            "correspondence":difference.correspondence,"resource":difference.resource,
-            "left_command":difference.left_command.to_string(),"right_command":difference.right_command.to_string()
-        }))
-    }))
+async fn compare_capture(
+    path: Option<String>,
+    frame: Option<String>,
+    workspace: State<'_, Workspace>,
+    comparison: State<'_, ComparisonWorkspace>,
+) -> Result<Value, String> {
+    let baseline = current(&workspace)?;
+    let frame = frame
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .map_err(error)?;
+    let (session, info) = tauri::async_runtime::spawn_blocking(move || {
+        let candidate = match path {
+            Some(path) => analysis::analyze(&PathBuf::from(path), frame),
+            None => {
+                let folder = tempfile::tempdir().map_err(error)?;
+                let file = folder.path().join("candidate.rlc");
+                renderlab_core::sample::write(&file, true).map_err(error)?;
+                analysis::analyze(&file, frame)
+            }
+        }.map_err(error)?;
+        let summary = analysis::compare(&baseline.report, &candidate).map_err(error)?;
+        let pairs = review::command_pairs(&baseline.report, &candidate);
+        let info = json!({
+            "same_guest_binary":summary.same_guest_binary,"comparable_snapshots":summary.comparable_snapshots,
+            "first_observed_difference":summary.first_observed_difference.map(|difference| json!({
+                "correspondence":difference.correspondence,"resource":difference.resource,
+                "left_command":difference.left_command.to_string(),"right_command":difference.right_command.to_string(),
+                "left_digest":difference.left_digest,"right_digest":difference.right_digest,
+            })),
+            "matches":pairs.len(), "baseline_total":baseline.commands.len(),
+            "candidate_total":candidate.frame.as_ref().map_or(0, |f| f.commands.len()),
+            "candidate_frame":candidate.frame.as_ref().map(|f| f.id.to_string()),
+            "candidate_frames":candidate.frames.iter().take(200).map(|f| json!({
+                "id":f.id.to_string(),"label":short(&f.label),
+            })).collect::<Vec<_>>(),
+        });
+        Ok::<_, String>((ComparisonSession { baseline, candidate: Capture::new(candidate), pairs }, info))
+    }).await.map_err(error)??;
+    *comparison.0.lock().map_err(error)? = Some(Arc::new(session));
+    Ok(info)
+}
+
+fn current_comparison(comparison: &ComparisonWorkspace) -> Result<Arc<ComparisonSession>, String> {
+    comparison
+        .0
+        .lock()
+        .map_err(error)?
+        .clone()
+        .ok_or_else(|| "Choose a candidate capture first.".into())
+}
+
+#[tauri::command]
+async fn comparison_page(
+    comparison: State<'_, ComparisonWorkspace>,
+    offset: usize,
+    changed: bool,
+) -> Result<Value, String> {
+    let session = current_comparison(&comparison)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let left_frame = session
+        .baseline
+        .report
+        .frame
+        .as_ref()
+        .ok_or("Missing baseline frame.")?;
+    let right_frame = session
+        .candidate
+        .report
+        .frame
+        .as_ref()
+        .ok_or("Missing candidate frame.")?;
+    let mut count = 0;
+    let mut items = Vec::new();
+    for (index, pair) in session.pairs.iter().enumerate() {
+        let a = &left_frame.commands[pair.baseline];
+        let b = &right_frame.commands[pair.candidate];
+        let gap_a = session.baseline.gaps.get(&a.id);
+        let gap_b = session.candidate.gaps.get(&b.id);
+        let differs = a
+            .gpu_duration_ns
+            .zip(b.gpu_duration_ns)
+            .is_some_and(|(x, y)| x != y)
+            || gap_a.zip(gap_b).is_some_and(|(x, y)| x != y);
+        if changed && !differs {
+            continue;
+        }
+        if count >= offset && items.len() < 50 {
+            items.push(json!({"index":index, "basis":pair.basis,
+                "left":command_row(a, &session.baseline),"right":command_row(b, &session.candidate)}));
+        }
+        count += 1;
+    }
+    Ok(json!({"items":items,"count":count}))
+    }).await.map_err(error)?
+}
+
+#[tauri::command]
+fn compare_commands(
+    comparison: State<'_, ComparisonWorkspace>,
+    index: usize,
+) -> Result<Value, String> {
+    let session = current_comparison(&comparison)?;
+    let pair = session
+        .pairs
+        .get(index)
+        .ok_or("Matched commands unavailable.")?;
+    Ok(json!({"left":details(&session.baseline, pair.baseline),
+        "right":details(&session.candidate, pair.candidate)}))
 }
 
 #[tauri::command]
@@ -549,6 +761,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Workspace::default())
+        .manage(ComparisonWorkspace::default())
         .manage(StaticWorkspace::default())
         .invoke_handler(tauri::generate_handler![
             open_capture,
@@ -562,6 +775,8 @@ fn main() {
             static_function,
             save_sample,
             compare_capture,
+            comparison_page,
+            compare_commands,
             probe_binary,
             list_live_processes,
             launch_capture_session,
