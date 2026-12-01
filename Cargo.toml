@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/core", "crates/cli", "desktop/src-tauri"]
-default-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "crates/capture-hook", "desktop/src-tauri"]
+default-members = ["crates/core", "crates/cli", "crates/capture-hook"]
 resolver = "3"
 
 [workspace.package]

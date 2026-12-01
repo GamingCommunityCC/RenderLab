@@ -1,62 +1,67 @@
-
 # RenderLab
 
-RenderLab is a local graphics reverse-engineering workbench. Its primary workflow opens a compiled executable, indexes CPU functions, and connects them to graphics imports, caller evidence, and embedded shader candidates. Runtime captures remain available in a separate workspace.
+RenderLab is a local graphics reverse-engineering workbench combining static binary inspection with generic live frame capture (D3D12 & Vulkan) into versioned `.rlc` captures.
 
-**Start with Analyze executable.** You do not need an RLC file for this workflow. See [Static research](docs/STATIC_RESEARCH.md) for the function inspector, saved projects, and ways to generate an RLC.
+**Workspaces:**
+- **1 Architecture**: Static PE32/PE32+/ELF inspection on disk (`renderlab static`, `renderlab research`), graphics API references, call edges, disassembly, and embedded DXBC shader candidates without launching executables.
+- **2 Capture game**: Runtime-independent live capture launcher and process attacher supporting **D3D12** (`renderlab_capture.dll` COM vtable + API hooks) and **Vulkan** (`VK_LAYER_RENDERLAB_capture`), separate host/guest selection (`game_scarlett_master.exe`), clear API/attach diagnostics, one-frame capture trigger (`F11` / UI button), and automatic `.rlc` opening.
+- **3 Runtime captures**: Command dependency graph, frame/queue timeline, resource bindings, pipeline/shader hashes, barriers, fences, and declared omissions.
+- **4 Frame comparison**: Cross-capture pass/digest comparison using guest executable SHA-256 and command matching.
+- **5 Settings & MCP**: Persistent settings (`%LOCALAPPDATA%\RenderLab\settings.json`), capture hotkeys/budgets/theme switcher (ShaderLab Dark, Teal Dark, Light), and interactive stdio MCP server setup + live handshake verification.
 
 ## Build and run
 
-The CLI builds on Windows and Linux. The desktop currently targets Windows with WebView2. Build from the repository root with Rust stable and Node 24.
+The CLI builds on Windows and Linux. The desktop workbench and live Windows capture hook target Windows x86-64. Build from the repository root with Rust stable and Node 24:
 
-    npm --prefix desktop ci
-    npm --prefix desktop run build
-    cargo build --locked --workspace --release
-    cargo test --locked --workspace
+```powershell
+npm --prefix desktop ci
+npm --prefix desktop run build
+cargo build --locked --workspace --release
+cargo test --locked --workspace
+```
 
-The executables are target/release/renderlab and target/release/renderlab-desktop, with an .exe suffix on Windows. The desktop opens in Architecture. Use Runtime captures to open or generate an RLC. Both workspaces use the same Rust engine as the CLI.
+Outputs in `target/release/`:
+- `renderlab.exe` (CLI + MCP stdio server)
+- `renderlab-desktop.exe` (Desktop GUI)
+- `renderlab_capture.dll` (Generic D3D12 hook + Vulkan explicit capture layer)
 
-## Analysis workflows
+## CLI workflows
 
-    renderlab static path/to/binary.exe --json
-    renderlab fixture left.rlc
-    renderlab fixture right.rlc --alternate
-    renderlab analyze left.rlc --frame 1
-    renderlab compare left.rlc right.rlc
-    renderlab profile left.rlc
-    renderlab validate left.rlc
-    renderlab export left.rlc --format dot > frame.dot
-    renderlab export left.rlc --format chrome-trace > cpu-trace.json
-    renderlab init research.rlab
-    renderlab import left.rlc --project research.rlab
-    renderlab list research.rlab --capture 1
-    renderlab mcp left.rlc --frame 1
+```powershell
+# Static inspection & live capture workflows
+renderlab probe path\to\host.exe
+renderlab processes
+renderlab capture-launch path\to\host.exe --guest path\to\game_scarlett_master.exe --backend auto --hotkey F11
+renderlab capture-trigger <PID>
+renderlab capture-status <PID>
 
-On Windows, run an opt-in D3D12 test on a physical adapter.
-
-    renderlab capture-d3d12 hardware.rlc
-    renderlab analyze hardware.rlc --json
-
-The hardware fixture uploads data on a copy queue, waits on that queue from a direct queue, runs a compute shader, and reads back and verifies all 1,024 results. It captures the actual dispatch and readback GPU timestamps. It executes only its own bounded workload.
+# Offline RLC analysis, comparison, projects & MCP
+renderlab static path\to\binary.exe --json
+renderlab analyze trace.rlc --frame 1
+renderlab compare left.rlc right.rlc
+renderlab validate trace.rlc
+renderlab mcp trace.rlc --frame 1
+```
 
 ## Capabilities
 
 | Workstream | Current support |
 | --- | --- |
-| Static analysis | PE32/PE32+ and supported ELF metadata, SHA-256, imports/exports, symbols, and structurally checked embedded DXBC candidates. The PE x64 pass uses unwind ranges and iced-x86 for graphics IAT references and candidate direct callers. |
-| Capture | Versioned chunked RLC, Zstandard compression, CRC validation, bounded streaming read/write, and atomic publication. |
-| Runtime | Verified D3D12 capture from an explicitly instrumented synthetic workload. Additional producers can record the same events using the capture library. |
-| Frame analysis | Command and queue inspection, observed fence and submission dependencies, inferred resource producers, resource lifetimes, logical copy bytes, and per-queue GPU timings. |
-| Cross-runtime comparison | Match comparable snapshots using guest executable SHA-256 and guest operation IDs, with a unique command label fallback. |
-| Desktop | Tauri and TypeScript frame explorer, command inspector, dependency graph, per-queue timing lanes, binary scan, and comparison. |
-| Projects and agents | SQLite capture and frame metadata index and a bounded read-only MCP stdio server. |
+| Static analysis | PE32/PE32+ and supported ELF metadata, SHA-256, imports/exports, x64 unwind + `iced-x86` graphics references/callers, embedded DXBC candidates. |
+| Live capture (D3D12) | Generic Launch + Attach backends (`renderlab_capture.dll`), Present frame boundaries, queues, PSOs + shader SHA-256, draws, dispatches, raytracing, copies, barriers, fences. |
+| Live capture (Vulkan) | Separate explicit layer backend (`VK_LAYER_RENDERLAB_capture`) via `VK_LAYER_PATH` + `VK_INSTANCE_LAYERS`, queues, buffers/images, SPIR-V hashes, draws, dispatches, barriers, submits, `vkQueuePresentKHR`. |
+| Capture format | Versioned chunked `.rlc`, Zstandard compression, CRC32 validation, bounded budgets, atomic write, declared omissions. |
+| Desktop & Settings | ShaderLab-inspired dark workbench, live session controls, host/guest separation, Settings page, and stdio MCP config/verification. |
+| Agents (MCP) | Read-only stdio MCP server (`2025-11-25`) exposing overview, paged frames/commands, dependency inspector, and critical path estimates. |
 
-## Development
+## Documentation
 
+- [Generic live capture guide (D3D12 & Vulkan)](docs/LIVE_CAPTURE.md)
 - [Capture format and instrumentation contract](docs/CAPTURE_FORMAT.md)
+- [Static research workflow](docs/STATIC_RESEARCH.md)
 - [Local MCP configuration and tool schemas](docs/MCP.md)
 - [Verification, benchmarks, and limitations](docs/VALIDATION.md)
 
-Use synthetic fixtures for tests and public examples. Keep game executables, extracted assets, private traces, and runtime credentials outside Git. Run formatting, Clippy, tests, and the frontend build before sending changes.
+Use synthetic fixtures or standalone test apps for public examples. Keep proprietary game executables, extracted assets, and private captures out of Git.
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

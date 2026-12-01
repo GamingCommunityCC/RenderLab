@@ -571,3 +571,156 @@ fn shader_containers(bytes: &[u8]) -> Vec<ShaderContainer> {
     }
     found
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BinaryProbe {
+    pub path: String,
+    pub format: String,
+    pub architecture: String,
+    pub is_64bit: bool,
+    pub entry_rva: u32,
+    pub file_bytes: u64,
+    pub sha256: String,
+    pub imported_dlls: Vec<String>,
+    pub detected_apis: Vec<String>,
+    pub supported_capture_apis: Vec<String>,
+    pub unsupported_apis: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_BINARY_BYTES {
+        return Err(invalid("binary missing or exceeds 512 MiB limit"));
+    }
+    let map = unsafe { memmap2::Mmap::map(&file)? };
+    Ok(format!("{:x}", Sha256::digest(&map)))
+}
+
+pub fn quick_probe(path: &Path) -> Result<BinaryProbe> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_BINARY_BYTES {
+        return Err(invalid("binary missing or exceeds 512 MiB limit"));
+    }
+    let map = unsafe { memmap2::Mmap::map(&file)? };
+    let sha256 = format!("{:x}", Sha256::digest(&map));
+
+    let mut format = "Unknown".to_owned();
+    let mut architecture = "unknown".to_owned();
+    let mut is_64bit = false;
+    let mut entry_rva = 0u32;
+    let mut dlls = BTreeSet::new();
+    let mut notes = Vec::new();
+
+    if let Ok(pe) = PeFile64::parse(&*map) {
+        format = "PE32+".into();
+        architecture = "x86-64".into();
+        is_64bit = true;
+        entry_rva = pe
+            .nt_headers()
+            .optional_header
+            .address_of_entry_point
+            .get(LE);
+        if let Ok(imports) = pe_imports(&pe, 8) {
+            for imp in imports {
+                dlls.insert(imp.library);
+            }
+        }
+    } else if let Ok(pe) = PeFile32::parse(&*map) {
+        format = "PE32".into();
+        architecture = "x86".into();
+        entry_rva = pe
+            .nt_headers()
+            .optional_header
+            .address_of_entry_point
+            .get(LE);
+        if let Ok(imports) = pe_imports(&pe, 4) {
+            for imp in imports {
+                dlls.insert(imp.library);
+            }
+        }
+    } else {
+        notes.push("Not a Windows PE32/PE32+ image.".into());
+    }
+
+    let mut detected = BTreeSet::new();
+    let mut supported = BTreeSet::new();
+    let mut unsupported = BTreeSet::new();
+
+    let classify = |name: &str,
+                    det: &mut BTreeSet<String>,
+                    sup: &mut BTreeSet<String>,
+                    unsup: &mut BTreeSet<String>| {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("d3d12") {
+            det.insert("D3D12".into());
+            sup.insert("D3D12".into());
+        } else if lower.contains("vulkan-1") || lower.contains("libvulkan") {
+            det.insert("Vulkan".into());
+            sup.insert("Vulkan".into());
+        } else if lower.contains("dxgi") {
+            det.insert("DXGI".into());
+        } else if lower.contains("d3d11") {
+            det.insert("D3D11".into());
+            unsup.insert("D3D11".into());
+        } else if lower.contains("opengl32") {
+            det.insert("OpenGL".into());
+            unsup.insert("OpenGL".into());
+        } else if lower.contains("amd_fidelityfx") || lower.contains("xboxbvhbuilder") {
+            det.insert("Xbox/Upscaler".into());
+        }
+    };
+
+    for dll in &dlls {
+        classify(dll, &mut detected, &mut supported, &mut unsupported);
+    }
+
+    // Many runtimes (e.g. Vulkan ash / delayed D3D12 loaders) load DLLs dynamically via LoadLibrary.
+    let hay = &map[..map.len().min(64 * 1024 * 1024)];
+    for (needle, api, is_sup) in [
+        (&b"d3d12.dll"[..], "D3D12", true),
+        (&b"D3D12CreateDevice"[..], "D3D12", true),
+        (&b"vulkan-1.dll"[..], "Vulkan", true),
+        (&b"vkCreateInstance"[..], "Vulkan", true),
+        (&b"dxgi.dll"[..], "DXGI", false),
+        (&b"d3d11.dll"[..], "D3D11", false),
+        (&b"opengl32.dll"[..], "OpenGL", false),
+    ] {
+        if hay
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+        {
+            detected.insert(api.into());
+            if is_sup {
+                supported.insert(api.into());
+            } else if matches!(api, "D3D11" | "OpenGL") {
+                unsupported.insert(api.into());
+            }
+        }
+    }
+
+    if detected.is_empty() {
+        notes.push("No direct D3D12/Vulkan/DXGI references found statically; runtime detection still engages upon launch.".into());
+    }
+    if !is_64bit {
+        notes.push(
+            "Live RenderLab capture hook currently supports 64-bit PE32+ executables only.".into(),
+        );
+    }
+
+    Ok(BinaryProbe {
+        path: path.to_string_lossy().into_owned(),
+        format,
+        architecture,
+        is_64bit,
+        entry_rva,
+        file_bytes: meta.len(),
+        sha256,
+        imported_dlls: dlls.into_iter().collect(),
+        detected_apis: detected.into_iter().collect(),
+        supported_capture_apis: supported.into_iter().collect(),
+        unsupported_apis: unsupported.into_iter().collect(),
+        notes,
+    })
+}

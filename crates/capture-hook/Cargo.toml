@@ -1,0 +1,33 @@
+[package]
+name = "renderlab-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "renderlab_capture"
+crate-type = ["cdylib"]
+
+[dependencies]
+renderlab-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+once_cell = "1"
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "encoder", "block_encoder"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

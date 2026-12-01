@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use renderlab_core::{analysis, binary, project, sample};
+use renderlab_core::{analysis, binary, live_capture, project, sample, settings};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -120,6 +120,46 @@ enum Operation {
         #[arg(long, default_value_t = 200)]
         commands_per_frame: u64,
     },
+    /// Probe an executable on disk to detect architecture and graphics API imports without launching.
+    Probe { path: PathBuf },
+    /// List running graphics processes and whether live attach or launch-through-RenderLab is supported.
+    Processes,
+    /// Launch a host executable armed with RenderLab live capture hooks (D3D12 + Vulkan).
+    CaptureLaunch {
+        host: PathBuf,
+        #[arg(long, default_value = "")]
+        args: String,
+        #[arg(long, default_value = "")]
+        workdir: String,
+        #[arg(long)]
+        guest: Option<PathBuf>,
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        #[arg(long, default_value = "auto")]
+        backend: String,
+        #[arg(long, default_value = "F11")]
+        hotkey: String,
+        #[arg(long)]
+        wait_for_capture_ms: Option<u64>,
+        #[arg(long)]
+        trigger_after_ms: Option<u64>,
+    },
+    /// Attach to an already-running process where supported and arm one-frame capture.
+    CaptureAttach {
+        pid: u32,
+        #[arg(long)]
+        guest: Option<PathBuf>,
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        #[arg(long, default_value = "auto")]
+        backend: String,
+        #[arg(long, default_value = "F11")]
+        hotkey: String,
+    },
+    /// Trigger a one-frame capture on an armed RenderLab capture session PID.
+    CaptureTrigger { pid: u32 },
+    /// Read current live capture status for a RenderLab session PID.
+    CaptureStatus { pid: u32 },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -356,6 +396,90 @@ fn run(cli: Cli) -> renderlab_core::Result<()> {
                 "write_ms":write_ms,"initial_read_ms":initial_read_ms,"repeat_read_ms":repeat_read_ms,
                 "method":"synthetic authored commands, initial read follows writing without OS cache eviction"
             }))?;
+        }
+        Operation::Probe { path } => {
+            print_json(&binary::quick_probe(&path)?)?;
+        }
+        Operation::Processes => {
+            print_json(&live_capture::list_processes()?)?;
+        }
+        Operation::CaptureLaunch {
+            host,
+            args,
+            workdir,
+            guest,
+            output_dir,
+            backend,
+            hotkey,
+            wait_for_capture_ms,
+            trigger_after_ms,
+        } => {
+            let cfg = settings::load();
+            let started = live_capture::launch_and_arm(&live_capture::SessionLaunchRequest {
+                host_exe: host.to_string_lossy().into_owned(),
+                args,
+                working_dir: workdir,
+                guest_exe: guest.map(|p| p.to_string_lossy().into_owned()),
+                output_dir: output_dir
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(cfg.capture_output_dir),
+                backend_mode: backend,
+                hotkey,
+                max_commands: cfg.max_frame_commands,
+                max_tracked_objects: cfg.max_tracked_objects,
+            })?;
+            if let Some(delay) = trigger_after_ms {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                let _ = live_capture::trigger_capture(started.pid);
+            }
+            if let Some(wait_ms) = wait_for_capture_ms {
+                let deadline = Instant::now() + std::time::Duration::from_millis(wait_ms);
+                let mut final_status = live_capture::poll_status(started.pid);
+                while Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    final_status = live_capture::poll_status(started.pid);
+                    if final_status.last_capture_path.is_some()
+                        || !final_status.alive
+                        || final_status.state == "error"
+                    {
+                        break;
+                    }
+                }
+                print_json(&serde_json::json!({
+                    "session": started,
+                    "status": final_status
+                }))?;
+            } else {
+                print_json(&started)?;
+            }
+        }
+        Operation::CaptureAttach {
+            pid,
+            guest,
+            output_dir,
+            backend,
+            hotkey,
+        } => {
+            let cfg = settings::load();
+            let started = live_capture::attach_process(&live_capture::SessionAttachRequest {
+                pid,
+                guest_exe: guest.map(|p| p.to_string_lossy().into_owned()),
+                output_dir: output_dir
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(cfg.capture_output_dir),
+                backend_mode: backend,
+                hotkey,
+                max_commands: cfg.max_frame_commands,
+                max_tracked_objects: cfg.max_tracked_objects,
+            })?;
+            print_json(&started)?;
+        }
+        Operation::CaptureTrigger { pid } => {
+            let seq = live_capture::trigger_capture(pid)?;
+            print_json(&serde_json::json!({"pid": pid, "trigger_seq": seq}))?;
+        }
+        Operation::CaptureStatus { pid } => {
+            print_json(&live_capture::poll_status(pid))?;
         }
     }
     Ok(())
